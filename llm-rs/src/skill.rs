@@ -23,8 +23,10 @@ struct Frontmatter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillSource {
     ProjectTcode,  // <cwd>/.tcode/skills/
+    ProjectAgents, // <cwd>/.agents/skills/
     ProjectClaude, // <cwd>/.claude/skills/
     UserTcode,     // ~/.tcode/skills/
+    UserAgents,    // ~/.agents/skills/
     UserClaude,    // ~/.claude/skills/
 }
 
@@ -32,8 +34,10 @@ impl std::fmt::Display for SkillSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SkillSource::ProjectTcode => write!(f, ".tcode/skills (project)"),
+            SkillSource::ProjectAgents => write!(f, ".agents/skills (project)"),
             SkillSource::ProjectClaude => write!(f, ".claude/skills (project)"),
             SkillSource::UserTcode => write!(f, "~/.tcode/skills (user)"),
+            SkillSource::UserAgents => write!(f, "~/.agents/skills (user)"),
             SkillSource::UserClaude => write!(f, "~/.claude/skills (user)"),
         }
     }
@@ -60,7 +64,9 @@ pub struct SkillMeta {
     pub disable_model_invocation: bool,
 }
 
-/// Scan all 4 skill directories, return deduplicated skills (project-local wins).
+/// Scan all 6 skill directories, return deduplicated skills (project-local wins).
+/// Order: project before user, and `.tcode` before `.agents` before `.claude`
+/// within each scope.
 /// Returns (skills, warnings) where warnings are duplicate-shadow messages.
 pub fn scan_skills() -> (Vec<SkillMeta>, Vec<String>) {
     let cwd = match std::env::current_dir() {
@@ -74,8 +80,10 @@ pub fn scan_skills() -> (Vec<SkillMeta>, Vec<String>) {
 
     let dirs: Vec<(PathBuf, SkillSource)> = vec![
         (cwd.join(".tcode/skills"), SkillSource::ProjectTcode),
+        (cwd.join(".agents/skills"), SkillSource::ProjectAgents),
         (cwd.join(".claude/skills"), SkillSource::ProjectClaude),
         (home.join(".tcode/skills"), SkillSource::UserTcode),
+        (home.join(".agents/skills"), SkillSource::UserAgents),
         (home.join(".claude/skills"), SkillSource::UserClaude),
     ];
 

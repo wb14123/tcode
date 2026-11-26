@@ -311,9 +311,11 @@ Skills are reusable instruction sets the agent can load on demand via a tool cal
 **Scan locations (first match wins):**
 
 1. `<project-root>/.tcode/skills/`
-2. `<project-root>/.claude/skills/`
-3. `~/.tcode/skills/`
-4. `~/.claude/skills/`
+2. `<project-root>/.agents/skills/`
+3. `<project-root>/.claude/skills/`
+4. `~/.tcode/skills/`
+5. `~/.agents/skills/`
+6. `~/.claude/skills/`
 
 If the same skill name appears in multiple directories, the first one found is used and duplicates produce a warning.
 
