@@ -8,15 +8,15 @@ bundled-frontend = ["dep:include_dir"]
 
 [dependencies]
 anyhow = "1"
-argon2 = "0.6.0-rc.8"
+argon2 = "0.6"
 axum = { version = "0.8", features = ["multipart"] }
 axum-extra = { version = "0.12", features = ["cookie"] }
 base64 = "0.23"
-dirs = "6"
+dirs = "7"
 getrandom = "0.4"
 include_dir = { version = "0.7", optional = true }
 llm-rs = { path = "../llm-rs" }
-parking_lot = "0.12"
+parking_lot = "0.13"
 password-hash = "0.6.1"
 rpassword = "7.5.2"
 serde = { version = "1", features = ["derive"] }

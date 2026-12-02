@@ -16,8 +16,8 @@
     "marked": "^18.0.7"
   },
   "devDependencies": {
-    "@types/node": "^24.13.3",
-    "typescript": "^5.9.3",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
     "vite": "^8.1.5"
   }
 }

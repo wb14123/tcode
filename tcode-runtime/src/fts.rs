@@ -231,7 +231,7 @@ pub fn search_with_cancel(
             });
     };
 
-    let Some(conn) = open_search_connection(base)? else {
+    let Some(mut conn) = open_search_connection(base)? else {
         return Ok(Vec::new());
     };
     let cancel_addr = cancel as *const AtomicBool as usize;

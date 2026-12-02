@@ -12,7 +12,7 @@ chrono = "0.4"
 tcode-web = { path = "../tcode-web" }
 tcode-runtime = { path = "../tcode-runtime" }
 tcode-encoding = { path = "../tcode-encoding" }
-dirs = "6"
+dirs = "7"
 auth = { path = "../auth" }
 lsp-client = { path = "../lsp-client" }
 llm-rs = { path = "../llm-rs" }
@@ -26,9 +26,9 @@ clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 futures = "0.3"
 bytes = "1"
-notify = "8.2.0"
-nix = { version = "0.31", features = ["term", "signal", "fs", "user"] }
-parking_lot = "0.12"
+notify = "9"
+nix = { version = "0.32", features = ["term", "signal", "fs", "user"] }
+parking_lot = "0.13"
 tokio-stream = "0.1.18"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
@@ -38,6 +38,6 @@ reqwest = { version = "0.13", features = ["json", "form"] }
 rand = "0.10"
 urlencoding = "2.1"
 ratatui = "0.30"
-rustyline = { version = "18", default-features = false }
+rustyline = { version = "19", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 webbrowser = "1"
