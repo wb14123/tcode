@@ -40,6 +40,7 @@ pub struct Bedrock {
     model_id: String,
     endpoint_url: Option<String>,
     cached_tool_defs: Option<ToolConfiguration>,
+    doc_cache: DocumentCache,
     pub media_dir: Option<PathBuf>,
 }
 
@@ -71,6 +72,7 @@ impl Bedrock {
             model_id: model_id.to_string(),
             endpoint_url,
             cached_tool_defs: None,
+            doc_cache: DocumentCache::default(),
             media_dir: None,
         })
     }
@@ -104,28 +106,60 @@ fn cache_point() -> Result<CachePointBlock> {
         .context("failed to build Bedrock cache point")
 }
 
-fn value_to_document(value: &Value) -> Document {
-    match value {
-        Value::Null => Document::Null,
-        Value::Bool(v) => Document::Bool(*v),
-        Value::Number(n) => {
-            if let Some(v) = n.as_u64() {
-                Document::Number(Number::PosInt(v))
-            } else if let Some(v) = n.as_i64() {
-                Document::Number(Number::NegInt(v))
-            } else if let Some(v) = n.as_f64() {
-                Document::Number(Number::Float(v))
-            } else {
-                Document::Null
+/// Converts JSON values into [`Document`] trees and reuses the trees it has
+/// already built.
+///
+/// The SDK serializes a `Document::Object` in the iteration order of its hash
+/// map, and every new map gets a new random hasher seed. Two conversions of one
+/// JSON object therefore produce two byte sequences. A prompt cache hit needs an
+/// identical byte prefix, so the provider must reuse the same tree.
+#[derive(Default)]
+pub(super) struct DocumentCache {
+    entries: parking_lot::Mutex<HashMap<String, Document>>,
+}
+
+impl DocumentCache {
+    pub(super) fn convert(&self, value: &Value) -> Document {
+        match value {
+            Value::Null => Document::Null,
+            Value::Bool(v) => Document::Bool(*v),
+            Value::Number(n) => {
+                if let Some(v) = n.as_u64() {
+                    Document::Number(Number::PosInt(v))
+                } else if let Some(v) = n.as_i64() {
+                    Document::Number(Number::NegInt(v))
+                } else if let Some(v) = n.as_f64() {
+                    Document::Number(Number::Float(v))
+                } else {
+                    Document::Null
+                }
+            }
+            Value::String(v) => Document::String(v.clone()),
+            Value::Array(values) => {
+                Document::Array(values.iter().map(|value| self.convert(value)).collect())
+            }
+            Value::Object(map) => {
+                let key = value.to_string();
+                let cached = self.entries.lock().get(&key).cloned();
+                if let Some(cached) = cached {
+                    return cached;
+                }
+                let document = Document::Object(
+                    map.iter()
+                        .map(|(key, value)| (key.clone(), self.convert(value)))
+                        .collect(),
+                );
+                let mut entries = self.entries.lock();
+                // A concurrent conversion can store the same object before this
+                // lock is taken. Return the stored tree so that both requests
+                // serialize the same key order.
+                if let Some(cached) = entries.get(&key) {
+                    return cached.clone();
+                }
+                entries.insert(key, document.clone());
+                document
             }
         }
-        Value::String(v) => Document::String(v.clone()),
-        Value::Array(values) => Document::Array(values.iter().map(value_to_document).collect()),
-        Value::Object(map) => Document::Object(
-            map.iter()
-                .map(|(key, value)| (key.clone(), value_to_document(value)))
-                .collect(),
-        ),
     }
 }
 
@@ -140,44 +174,27 @@ fn thinking_budget(options: &ChatOptions) -> Option<u32> {
     }
 }
 
-pub(super) fn build_thinking_document(budget: u32) -> Document {
-    Document::Object(HashMap::from([(
-        "thinking".to_string(),
-        Document::Object(HashMap::from([
-            ("type".to_string(), Document::String("enabled".to_string())),
-            (
-                "budget_tokens".to_string(),
-                Document::Number(Number::PosInt(u64::from(budget))),
-            ),
-            (
-                "display".to_string(),
-                Document::String("summarized".to_string()),
-            ),
-        ])),
-    )]))
+pub(super) fn build_thinking_document(budget: u32, cache: &DocumentCache) -> Document {
+    cache.convert(&json!({
+        "thinking": {
+            "type": "enabled",
+            "budget_tokens": budget,
+            "display": "summarized",
+        },
+    }))
 }
 
 /// Build the additionalModelRequestFields document for adaptive thinking models.
-fn build_adaptive_thinking_document(effort_str: &str) -> Document {
-    Document::Object(HashMap::from([
-        (
-            "thinking".to_string(),
-            Document::Object(HashMap::from([
-                ("type".to_string(), Document::String("adaptive".to_string())),
-                (
-                    "display".to_string(),
-                    Document::String("summarized".to_string()),
-                ),
-            ])),
-        ),
-        (
-            "output_config".to_string(),
-            Document::Object(HashMap::from([(
-                "effort".to_string(),
-                Document::String(effort_str.to_string()),
-            )])),
-        ),
-    ]))
+fn build_adaptive_thinking_document(effort_str: &str, cache: &DocumentCache) -> Document {
+    cache.convert(&json!({
+        "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+        },
+        "output_config": {
+            "effort": effort_str,
+        },
+    }))
 }
 
 /// Build the additionalModelRequestFields document for Amazon Ergo.
@@ -187,20 +204,13 @@ fn build_adaptive_thinking_document(effort_str: &str) -> Document {
 /// the model to return visible reasoning text; `detailed` selects the most
 /// verbose summary it supports. Without it the response contains only
 /// redacted/encrypted reasoning.
-fn build_ergo_reasoning_document(effort_str: &str) -> Document {
-    Document::Object(HashMap::from([(
-        "reasoning".to_string(),
-        Document::Object(HashMap::from([
-            (
-                "effort".to_string(),
-                Document::String(effort_str.to_string()),
-            ),
-            (
-                "summary".to_string(),
-                Document::String("detailed".to_string()),
-            ),
-        ])),
-    )]))
+fn build_ergo_reasoning_document(effort_str: &str, cache: &DocumentCache) -> Document {
+    cache.convert(&json!({
+        "reasoning": {
+            "effort": effort_str,
+            "summary": "detailed",
+        },
+    }))
 }
 
 /// Select the model-specific reasoning request fields and output token limit.
@@ -210,6 +220,7 @@ fn build_ergo_reasoning_document(effort_str: &str) -> Document {
 pub(super) fn reasoning_request_fields(
     model: &str,
     options: &ChatOptions,
+    cache: &DocumentCache,
 ) -> (Option<Document>, u32) {
     let default_output_limit = model_max_output_tokens(model);
 
@@ -220,7 +231,10 @@ pub(super) fn reasoning_request_fields(
             .unwrap_or(&ReasoningEffort::XHigh)
             .as_ergo_effort();
         let max_tokens = options.max_tokens.unwrap_or(default_output_limit);
-        return (Some(build_ergo_reasoning_document(effort)), max_tokens);
+        return (
+            Some(build_ergo_reasoning_document(effort, cache)),
+            max_tokens,
+        );
     }
 
     if is_manual_only_model(model) {
@@ -230,7 +244,10 @@ pub(super) fn reasoning_request_fields(
             (Some(b), None) => b + default_output_limit,
             (None, None) => default_output_limit,
         };
-        (budget.map(build_thinking_document), max_tokens)
+        (
+            budget.map(|budget| build_thinking_document(budget, cache)),
+            max_tokens,
+        )
     } else {
         let effort = options
             .reasoning_effort
@@ -238,13 +255,16 @@ pub(super) fn reasoning_request_fields(
             .unwrap_or(&ReasoningEffort::XHigh);
         let max_tokens = options.max_tokens.unwrap_or(default_output_limit);
         (
-            Some(build_adaptive_thinking_document(effort.as_str())),
+            Some(build_adaptive_thinking_document(effort.as_str(), cache)),
             max_tokens,
         )
     }
 }
 
-pub(super) fn build_tool_config(tools: &[Arc<Tool>]) -> Result<Option<ToolConfiguration>> {
+pub(super) fn build_tool_config(
+    tools: &[Arc<Tool>],
+    cache: &DocumentCache,
+) -> Result<Option<ToolConfiguration>> {
     if tools.is_empty() {
         return Ok(None);
     }
@@ -252,7 +272,7 @@ pub(super) fn build_tool_config(tools: &[Arc<Tool>]) -> Result<Option<ToolConfig
     let tool_specs = tools
         .iter()
         .map(|t| {
-            let schema = value_to_document(&tool::normalize_schema(&t.param_schema));
+            let schema = cache.convert(&tool::normalize_schema(&t.param_schema));
             let spec = ToolSpecification::builder()
                 .name(format!("{}{}", TOOL_PREFIX, t.name))
                 .description(t.description.clone())
@@ -319,7 +339,7 @@ fn media_content_block(
     }
 }
 
-fn convert_raw_content(raw: &Value) -> Result<Option<Vec<ContentBlock>>> {
+fn convert_raw_content(raw: &Value, cache: &DocumentCache) -> Result<Option<Vec<ContentBlock>>> {
     let Some(blocks) = raw.get("content").and_then(Value::as_array) else {
         return Ok(None);
     };
@@ -355,7 +375,7 @@ fn convert_raw_content(raw: &Value) -> Result<Option<Vec<ContentBlock>>> {
                 };
                 let input = block
                     .get("input")
-                    .map(value_to_document)
+                    .map(|input| cache.convert(input))
                     .unwrap_or(Document::Null);
                 let tool_use = ToolUseBlock::builder()
                     .tool_use_id(id)
@@ -412,7 +432,11 @@ fn convert_raw_content(raw: &Value) -> Result<Option<Vec<ContentBlock>>> {
     Ok(Some(content))
 }
 
-fn assistant_content_blocks(content: &str, tool_calls: &[ToolCall]) -> Result<Vec<ContentBlock>> {
+fn assistant_content_blocks(
+    content: &str,
+    tool_calls: &[ToolCall],
+    cache: &DocumentCache,
+) -> Result<Vec<ContentBlock>> {
     let mut blocks = Vec::new();
     if !content.is_empty() {
         blocks.push(ContentBlock::Text(content.to_string()));
@@ -422,7 +446,7 @@ fn assistant_content_blocks(content: &str, tool_calls: &[ToolCall]) -> Result<Ve
         let tool_use = ToolUseBlock::builder()
             .tool_use_id(tool_call.id.clone())
             .name(format!("{}{}", TOOL_PREFIX, tool_call.name))
-            .input(value_to_document(&input_value))
+            .input(cache.convert(&input_value))
             .build()
             .context("failed to build Bedrock assistant tool use block")?;
         blocks.push(ContentBlock::ToolUse(tool_use));
@@ -509,6 +533,7 @@ fn flush_pending_tool_results(
 pub(super) fn convert_to_sdk_messages(
     msgs: &[LLMMessage],
     media_dir: &Option<PathBuf>,
+    cache: &DocumentCache,
     message_cache_points: bool,
 ) -> Result<ConvertedMessages> {
     let mut system = Vec::new();
@@ -565,10 +590,10 @@ pub(super) fn convert_to_sdk_messages(
             } => {
                 flush_pending_tool_results(&mut messages, &mut pending_tool_results)?;
                 let blocks = if let Some(raw) = raw {
-                    convert_raw_content(raw)?
-                        .unwrap_or(assistant_content_blocks(content, tool_calls)?)
+                    convert_raw_content(raw, cache)?
+                        .unwrap_or(assistant_content_blocks(content, tool_calls, cache)?)
                 } else {
-                    assistant_content_blocks(content, tool_calls)?
+                    assistant_content_blocks(content, tool_calls, cache)?
                 };
                 messages.push(
                     Message::builder()
@@ -1072,7 +1097,7 @@ impl BedrockStreamState {
 
 impl LLM for Bedrock {
     fn register_tools(&mut self, tools: Vec<Arc<Tool>>) {
-        self.cached_tool_defs = match build_tool_config(&tools) {
+        self.cached_tool_defs = match build_tool_config(&tools, &self.doc_cache) {
             Ok(config) => config,
             Err(e) => {
                 tracing::error!(error = %e, "failed to build Bedrock tool configuration");
@@ -1098,6 +1123,7 @@ impl LLM for Bedrock {
         let converted = match convert_to_sdk_messages(
             msgs,
             &media_dir,
+            &self.doc_cache,
             !is_amazon_ergo_model(model.as_str()),
         ) {
             Ok(converted) => converted,
@@ -1108,7 +1134,8 @@ impl LLM for Bedrock {
             }
         };
 
-        let (additional_fields, max_tokens) = reasoning_request_fields(model.as_str(), options);
+        let (additional_fields, max_tokens) =
+            reasoning_request_fields(model.as_str(), options, &self.doc_cache);
         let inference_config = InferenceConfiguration::builder()
             .max_tokens(i32::try_from(max_tokens).unwrap_or(i32::MAX))
             .build();
@@ -1200,6 +1227,7 @@ impl LLM for Bedrock {
             model_id: self.model_id.clone(),
             endpoint_url: self.endpoint_url.clone(),
             cached_tool_defs: None,
+            doc_cache: DocumentCache::default(),
             media_dir: self.media_dir.clone(),
         })
     }

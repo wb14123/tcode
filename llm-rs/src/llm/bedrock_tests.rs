@@ -19,9 +19,9 @@ use aws_smithy_types::{Blob, Document};
 use serde_json::json;
 
 use super::bedrock::{
-    BedrockStreamState, ERROR_BODY_LIMIT, MAX_CACHE_POINTS_PER_REQUEST, RequestFailure,
-    build_thinking_document, build_tool_config, convert_to_sdk_messages, describe_request_failure,
-    reasoning_request_fields,
+    BedrockStreamState, ConvertedMessages, DocumentCache, ERROR_BODY_LIMIT,
+    MAX_CACHE_POINTS_PER_REQUEST, RequestFailure, build_thinking_document, build_tool_config,
+    convert_to_sdk_messages, describe_request_failure, reasoning_request_fields,
 };
 use super::{ChatOptions, LLMEvent, LLMMessage, ReasoningEffort, StopReason, ToolCall};
 use crate::media::{ContentPart, MediaData};
@@ -56,6 +56,60 @@ fn system_cache_point_count(blocks: &[aws_sdk_bedrockruntime::types::SystemConte
         .count()
 }
 
+/// Collects the keys of every object in a document, depth first.
+///
+/// `Document` equality cannot compare the iteration order of its hash map, so
+/// the order is read from the keys.
+fn object_key_order(document: &Document) -> Vec<String> {
+    fn collect(document: &Document, keys: &mut Vec<String>) {
+        match document {
+            Document::Object(map) => {
+                for (key, value) in map {
+                    keys.push(key.clone());
+                    collect(value, keys);
+                }
+            }
+            Document::Array(items) => {
+                for item in items {
+                    collect(item, keys);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut keys = Vec::new();
+    collect(document, &mut keys);
+    keys
+}
+
+fn first_tool_input(document: &ConvertedMessages) -> anyhow::Result<&Document> {
+    for message in &document.messages {
+        for block in message.content() {
+            if let ContentBlock::ToolUse(tool_use) = block {
+                return Ok(tool_use.input());
+            }
+        }
+    }
+    anyhow::bail!("converted messages contain no tool use block");
+}
+
+fn tool_input_schema(tools: &[Arc<Tool>], cache: &DocumentCache) -> anyhow::Result<Document> {
+    let Some(config) = build_tool_config(tools, cache)? else {
+        anyhow::bail!("tool config should be present");
+    };
+    let Some(spec) = config.tools().first() else {
+        anyhow::bail!("tool configuration should contain one tool");
+    };
+    let Ok(spec) = spec.as_tool_spec() else {
+        anyhow::bail!("tool configuration should contain a tool spec");
+    };
+    let Some(ToolInputSchema::Json(schema)) = spec.input_schema() else {
+        anyhow::bail!("tool input schema should be JSON");
+    };
+    Ok(schema.clone())
+}
+
 #[test]
 fn cache_points_are_capped_and_prefer_recent_user_messages() -> anyhow::Result<()> {
     let msgs = vec![
@@ -72,7 +126,8 @@ fn cache_points_are_capped_and_prefer_recent_user_messages() -> anyhow::Result<(
         LLMMessage::User(vec![ContentPart::Text("u5".to_string())]),
     ];
 
-    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
+    let cache = DocumentCache::default();
+    let converted = convert_to_sdk_messages(&msgs, &None, &cache, true)?;
     let system_cache_points = converted
         .system
         .as_deref()
@@ -104,7 +159,8 @@ fn ergo_conversion_keeps_only_system_cache_point() -> anyhow::Result<()> {
         LLMMessage::User(vec![ContentPart::Text("u2".to_string())]),
     ];
 
-    let converted = convert_to_sdk_messages(&msgs, &None, false)?;
+    let cache = DocumentCache::default();
+    let converted = convert_to_sdk_messages(&msgs, &None, &cache, false)?;
     let system_cache_points = converted
         .system
         .as_deref()
@@ -136,7 +192,8 @@ fn raw_assistant_content_round_trips_tool_use_and_thinking() -> anyhow::Result<(
         raw: Some(raw),
     }];
 
-    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
+    let cache = DocumentCache::default();
+    let converted = convert_to_sdk_messages(&msgs, &None, &cache, true)?;
     let content = converted.messages[0].content();
     assert!(matches!(&content[0], ContentBlock::Text(text) if text == "hello"));
     assert!(
@@ -159,7 +216,8 @@ fn raw_redacted_reasoning_round_trips_as_bedrock_redacted_content() -> anyhow::R
         raw: Some(raw),
     }];
 
-    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
+    let cache = DocumentCache::default();
+    let converted = convert_to_sdk_messages(&msgs, &None, &cache, true)?;
     let content = converted.messages[0].content();
     assert!(matches!(&content[0], ContentBlock::ReasoningContent(
         aws_sdk_bedrockruntime::types::ReasoningContentBlock::RedactedContent(blob)
@@ -182,7 +240,8 @@ fn tool_result_and_document_messages_convert_to_bedrock_blocks() -> anyhow::Resu
         },
     ];
 
-    let converted = convert_to_sdk_messages(&msgs, &Some(dir), true)?;
+    let cache = DocumentCache::default();
+    let converted = convert_to_sdk_messages(&msgs, &Some(dir), &cache, true)?;
     let user_content = converted.messages[0].content();
     assert!(matches!(&user_content[0], ContentBlock::Text(text) if text == "Document attached."));
     assert!(
@@ -231,7 +290,8 @@ fn adjacent_tool_results_are_grouped_into_one_user_message() -> anyhow::Result<(
         },
     ];
 
-    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
+    let cache = DocumentCache::default();
+    let converted = convert_to_sdk_messages(&msgs, &None, &cache, true)?;
     assert_eq!(converted.messages.len(), 2);
     let tool_result_blocks: Vec<_> = converted.messages[1]
         .content()
@@ -258,7 +318,9 @@ fn tool_config_prefixes_names_and_preserves_schema() -> anyhow::Result<()> {
         "required": ["query"]
     }))?;
     let tool = Tool::new_sentinel("search", "Search things", schema);
-    let config = build_tool_config(&[Arc::new(tool)])?.expect("tool config should be present");
+    let cache = DocumentCache::default();
+    let config =
+        build_tool_config(&[Arc::new(tool)], &cache)?.expect("tool config should be present");
     let spec = config.tools()[0]
         .as_tool_spec()
         .expect("expected tool spec");
@@ -276,7 +338,8 @@ fn tool_config_prefixes_names_and_preserves_schema() -> anyhow::Result<()> {
 
 #[test]
 fn thinking_document_uses_expected_budget_shape() -> anyhow::Result<()> {
-    let doc = build_thinking_document(16_000);
+    let cache = DocumentCache::default();
+    let doc = build_thinking_document(16_000, &cache);
     let Document::Object(root) = doc else {
         anyhow::bail!("thinking document should be an object");
     };
@@ -300,7 +363,8 @@ fn ergo_reasoning_fields_use_top_level_reasoning_effort() -> anyhow::Result<()> 
         reasoning_effort: Some(ReasoningEffort::XHigh),
         ..ChatOptions::default()
     };
-    let (fields, max_tokens) = reasoning_request_fields("global.amazon.ergo-1.0", &options);
+    let cache = DocumentCache::default();
+    let (fields, max_tokens) = reasoning_request_fields("global.amazon.ergo-1.0", &options, &cache);
 
     let Some(Document::Object(root)) = fields else {
         anyhow::bail!("ergo reasoning fields should be an object");
@@ -328,7 +392,8 @@ fn ergo_minimal_effort_maps_down_to_low() -> anyhow::Result<()> {
         reasoning_effort: Some(ReasoningEffort::Minimal),
         ..ChatOptions::default()
     };
-    let (fields, _) = reasoning_request_fields("us.amazon.ergo-1.0", &options);
+    let cache = DocumentCache::default();
+    let (fields, _) = reasoning_request_fields("us.amazon.ergo-1.0", &options, &cache);
 
     let Some(Document::Object(root)) = fields else {
         anyhow::bail!("ergo reasoning fields should be an object");
@@ -349,8 +414,9 @@ fn claude_reasoning_fields_keep_adaptive_shape() -> anyhow::Result<()> {
         reasoning_effort: Some(ReasoningEffort::High),
         ..ChatOptions::default()
     };
+    let cache = DocumentCache::default();
     let (fields, max_tokens) =
-        reasoning_request_fields("us.anthropic.claude-opus-4-6-v1", &options);
+        reasoning_request_fields("us.anthropic.claude-opus-4-6-v1", &options, &cache);
 
     let Some(Document::Object(root)) = fields else {
         anyhow::bail!("claude reasoning fields should be an object");
@@ -368,8 +434,9 @@ fn claude_45_reasoning_fields_use_manual_budget_shape() -> anyhow::Result<()> {
         reasoning_effort: Some(ReasoningEffort::High),
         ..ChatOptions::default()
     };
+    let cache = DocumentCache::default();
     let (fields, max_tokens) =
-        reasoning_request_fields("us.anthropic.claude-opus-4-5-v1", &options);
+        reasoning_request_fields("us.anthropic.claude-opus-4-5-v1", &options, &cache);
 
     let Some(Document::Object(root)) = fields else {
         anyhow::bail!("claude 4.5 reasoning fields should be an object");
@@ -383,6 +450,113 @@ fn claude_45_reasoning_fields_use_manual_budget_shape() -> anyhow::Result<()> {
     );
     assert!(!root.contains_key("output_config"));
     assert_eq!(max_tokens, 24_000 + 64_000);
+    Ok(())
+}
+
+#[test]
+fn tool_use_input_key_order_is_stable_across_conversions() -> anyhow::Result<()> {
+    let raw = json!({
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "search",
+            "input": {
+                "alpha": 1, "bravo": 2, "charlie": 3,
+                "delta": 4, "echo": 5, "foxtrot": 6
+            }
+        }]
+    });
+    let msgs = vec![LLMMessage::Assistant {
+        content: String::new(),
+        tool_calls: vec![],
+        raw: Some(raw),
+    }];
+
+    let cache = DocumentCache::default();
+    let mut orders: Vec<Vec<String>> = Vec::new();
+    for _ in 0..3 {
+        let converted = convert_to_sdk_messages(&msgs, &None, &cache, true)?;
+        orders.push(object_key_order(first_tool_input(&converted)?));
+    }
+
+    assert!(
+        orders.windows(2).all(|pair| pair[0] == pair[1]),
+        "tool use input key order is not stable: {orders:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tool_config_schema_key_order_is_stable_across_calls() -> anyhow::Result<()> {
+    let schema = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Text to search for"},
+            "limit": {"type": "integer", "minimum": 1},
+            "tags": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["query", "limit", "tags"]
+    }))?;
+    let tools = [Arc::new(Tool::new_sentinel(
+        "search",
+        "Search things",
+        schema,
+    ))];
+    let cache = DocumentCache::default();
+
+    let first = object_key_order(&tool_input_schema(&tools, &cache)?);
+    let second = object_key_order(&tool_input_schema(&tools, &cache)?);
+
+    assert_eq!(
+        first, second,
+        "tool schema key order is not stable: {first:?} then {second:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn consecutive_rounds_share_the_history_prefix() -> anyhow::Result<()> {
+    let raw = json!({
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "search",
+            "input": {
+                "alpha": 1, "bravo": 2, "charlie": 3,
+                "delta": 4, "echo": 5, "foxtrot": 6
+            }
+        }]
+    });
+    let round_one = vec![
+        LLMMessage::System("system prompt".to_string()),
+        LLMMessage::User(vec![ContentPart::Text("find the record".to_string())]),
+        LLMMessage::Assistant {
+            content: String::new(),
+            tool_calls: vec![],
+            raw: Some(raw),
+        },
+    ];
+    let mut round_two = round_one.clone();
+    round_two.push(LLMMessage::ToolResult {
+        tool_call_id: "toolu_1".to_string(),
+        content: vec![ContentPart::Text("record found".to_string())],
+    });
+    round_two.push(LLMMessage::User(vec![ContentPart::Text(
+        "summarize it".to_string(),
+    )]));
+
+    let cache = DocumentCache::default();
+    let first = object_key_order(first_tool_input(&convert_to_sdk_messages(
+        &round_one, &None, &cache, true,
+    )?)?);
+    let second = object_key_order(first_tool_input(&convert_to_sdk_messages(
+        &round_two, &None, &cache, true,
+    )?)?);
+
+    assert_eq!(
+        first, second,
+        "the replayed tool use input changes key order: {first:?} then {second:?}"
+    );
     Ok(())
 }
 
