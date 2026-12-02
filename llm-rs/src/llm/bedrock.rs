@@ -16,6 +16,9 @@ use aws_sdk_bedrockruntime::types::{
     SystemContentBlock, ToolConfiguration, ToolInputSchema, ToolResultBlock,
     ToolResultContentBlock, ToolSpecification, ToolUseBlock,
 };
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::{Blob, Document, Number};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -563,6 +566,214 @@ fn raw_from_content(content: Vec<Value>) -> Value {
     })
 }
 
+pub(super) const ERROR_BODY_LIMIT: usize = 1024;
+const REQUEST_ID_HEADERS: [&str; 3] = ["x-amzn-requestid", "x-amzn-request-id", "x-amz-request-id"];
+
+/// One Bedrock request failure, split into its message and its log fields.
+pub(super) struct RequestFailure {
+    pub(super) message: String,
+    pub(super) code: Option<String>,
+    pub(super) http_status: Option<u16>,
+    pub(super) request_id: Option<String>,
+}
+
+/// Describes a failed request as one line, without the caller prefix.
+///
+/// The caller passes `response` because the raw type of `error` does not always
+/// carry an HTTP response.
+pub(super) fn describe_request_failure<E, R>(
+    error: &SdkError<E, R>,
+    response: Option<&HttpResponse>,
+    model: &str,
+    region: &str,
+) -> RequestFailure
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+    R: std::fmt::Debug + 'static,
+{
+    let http_status = response.map(|response| response.status().as_u16());
+    let request_id = response.and_then(request_id_from_headers);
+    let code = error
+        .as_service_error()
+        .and_then(|service_error| service_error.code())
+        .map(str::to_string);
+
+    let (head, parts, detail) = match error {
+        SdkError::ServiceError(context) => {
+            let service_error = context.err();
+            // The Display of this variant is the fixed phrase `service error`, so the
+            // service code names the failure.
+            let head = match code.as_deref() {
+                Some(code) => code.to_string(),
+                None => error.to_string(),
+            };
+            let detail = service_error
+                .message()
+                .map(str::to_string)
+                .unwrap_or_else(|| service_error.to_string());
+            (head, http_parts(http_status, request_id.as_deref()), detail)
+        }
+        SdkError::ResponseError(_) => (
+            "unmodeled response".to_string(),
+            http_parts(http_status, request_id.as_deref()),
+            body_excerpt(response),
+        ),
+        SdkError::DispatchFailure(_) => (
+            "dispatch failure".to_string(),
+            Vec::new(),
+            with_model_context(source_chain(error), model, region),
+        ),
+        SdkError::TimeoutError(_) => (
+            "request timed out".to_string(),
+            model_parts(model, region),
+            String::new(),
+        ),
+        SdkError::ConstructionFailure(_) => (
+            "failed to construct request".to_string(),
+            Vec::new(),
+            with_model_context(source_chain(error), model, region),
+        ),
+        _ => (error.to_string(), model_parts(model, region), String::new()),
+    };
+
+    RequestFailure {
+        message: single_line(&compose_line(&head, &parts, &detail)),
+        code,
+        http_status,
+        request_id,
+    }
+}
+
+/// Joins the head, the context parts and the detail into one line.
+///
+/// An absent piece leaves no trace, including its label.
+fn compose_line(head: &str, parts: &[String], detail: &str) -> String {
+    let mut line = String::new();
+    if !head.is_empty() {
+        line.push_str(head);
+        line.push_str(&parenthetical(parts));
+    }
+    if !detail.is_empty() {
+        if !line.is_empty() {
+            line.push_str(": ");
+        }
+        line.push_str(detail);
+    }
+    line
+}
+
+/// Wraps the parts in one parenthetical, with the leading space.
+/// Returns an empty string when there are no parts.
+fn parenthetical(parts: &[String]) -> String {
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+/// Appends the model and the region to one cause text.
+fn with_model_context(text: String, model: &str, region: &str) -> String {
+    format!("{text}{}", parenthetical(&model_parts(model, region)))
+}
+
+fn http_parts(http_status: Option<u16>, request_id: Option<&str>) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(http_status) = http_status {
+        parts.push(format!("HTTP {http_status}"));
+    }
+    if let Some(request_id) = request_id {
+        parts.push(format!("request id {request_id}"));
+    }
+    parts
+}
+
+fn model_parts(model: &str, region: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    if !model.is_empty() {
+        parts.push(format!("model={model}"));
+    }
+    if !region.is_empty() {
+        parts.push(format!("region={region}"));
+    }
+    parts
+}
+
+/// Returns the first request id header. Header names are case-insensitive.
+fn request_id_from_headers(response: &HttpResponse) -> Option<String> {
+    REQUEST_ID_HEADERS
+        .iter()
+        .find_map(|name| response.headers().get(*name))
+        .map(str::to_string)
+}
+
+/// Joins the causes of the error, starting at its first cause.
+fn source_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut causes: Vec<String> = Vec::new();
+    let mut current = error.source();
+    while let Some(cause) = current {
+        causes.push(cause.to_string());
+        current = cause.source();
+    }
+    causes.join(": ")
+}
+
+/// Returns the response body as text, capped at `ERROR_BODY_LIMIT` bytes.
+fn body_excerpt(response: Option<&HttpResponse>) -> String {
+    let Some(response) = response else {
+        return "body unavailable: no HTTP response".to_string();
+    };
+    // The runtime reads the error body into memory before it deserializes the error.
+    let Some(body) = response.body().bytes() else {
+        return "body unavailable: response body is not in memory".to_string();
+    };
+
+    let truncated = body.len() > ERROR_BODY_LIMIT;
+    let mut excerpt = decode_body(&body[..body.len().min(ERROR_BODY_LIMIT)], truncated);
+    if truncated {
+        excerpt.push_str(&format!(" ... [truncated at {ERROR_BODY_LIMIT} bytes]"));
+    }
+    excerpt
+}
+
+/// Decodes a body. `capped` tells that `body` is a prefix of a longer body.
+fn decode_body(body: &[u8], capped: bool) -> String {
+    match std::str::from_utf8(body) {
+        Ok(text) => text.to_string(),
+        // The cap can split a multi-byte character. The bytes before the split stay valid.
+        Err(error) if capped && error.error_len().is_none() && error.valid_up_to() > 0 => {
+            match std::str::from_utf8(&body[..error.valid_up_to()]) {
+                Ok(text) => text.to_string(),
+                Err(_) => invalid_body_text(body),
+            }
+        }
+        Err(_) => invalid_body_text(body),
+    }
+}
+
+/// Describes a body that is not valid UTF-8. The bytes stay visible as hex.
+fn invalid_body_text(body: &[u8]) -> String {
+    let hex = body
+        .iter()
+        .take(32)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::warn!(
+        body_bytes = body.len(),
+        "Bedrock error body is not valid UTF-8"
+    );
+    format!(
+        "body is not valid UTF-8: {} bytes, first 32 bytes: {hex}",
+        body.len()
+    )
+}
+
+/// Replaces each run of whitespace with one space, so the line holds no newline.
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(super) struct BedrockStreamState {
     emitted_start: bool,
     input_tokens: i32,
@@ -842,6 +1053,10 @@ impl LLM for Bedrock {
             .max_tokens(i32::try_from(max_tokens).unwrap_or(i32::MAX))
             .build();
 
+        // The request builder consumes `model`, and the stream cannot borrow `self`.
+        let error_model = model.clone();
+        let error_region = self.region.clone();
+
         Box::pin(stream! {
             let mut request = client
                 .converse_stream()
@@ -862,7 +1077,20 @@ impl LLM for Bedrock {
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(e) => {
-                    yield LLMEvent::Error(format!("Bedrock ConverseStream request failed: {e}"));
+                    let failure =
+                        describe_request_failure(&e, e.raw_response(), &error_model, &error_region);
+                    let line =
+                        format!("Bedrock ConverseStream request failed: {}", failure.message);
+                    tracing::error!(
+                        operation = "converse_stream_send",
+                        code = failure.code.as_deref(),
+                        http_status = failure.http_status,
+                        request_id = failure.request_id.as_deref(),
+                        model = %error_model,
+                        region = %error_region,
+                        message = %line,
+                    );
+                    yield LLMEvent::Error(line);
                     return;
                 }
             };
@@ -873,7 +1101,19 @@ impl LLM for Bedrock {
             while let Some(event) = match stream.recv().await {
                 Ok(event) => event,
                 Err(e) => {
-                    yield LLMEvent::Error(format!("Bedrock stream error: {e}"));
+                    // The event stream error carries no HTTP response.
+                    let failure = describe_request_failure(&e, None, &error_model, &error_region);
+                    let line = format!("Bedrock stream error: {}", failure.message);
+                    tracing::error!(
+                        operation = "converse_stream_recv",
+                        code = failure.code.as_deref(),
+                        http_status = failure.http_status,
+                        request_id = failure.request_id.as_deref(),
+                        model = %error_model,
+                        region = %error_region,
+                        message = %line,
+                    );
+                    yield LLMEvent::Error(line);
                     return;
                 }
             } {

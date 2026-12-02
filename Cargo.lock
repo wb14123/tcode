@@ -2944,6 +2944,7 @@ dependencies = [
  "async-stream",
  "aws-config",
  "aws-sdk-bedrockruntime",
+ "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.23.1",
  "chrono",

@@ -1,18 +1,26 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aws_sdk_bedrockruntime::error::ConnectorError;
+use aws_sdk_bedrockruntime::operation::converse_stream::ConverseStreamError;
+use aws_sdk_bedrockruntime::types::error::ValidationException;
 use aws_sdk_bedrockruntime::types::{
     ContentBlock, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStart,
     ContentBlockStartEvent, ContentBlockStopEvent, ConversationRole, ConverseStreamMetadataEvent,
     ConverseStreamOutput, MessageStartEvent, MessageStopEvent, ReasoningContentBlockDelta,
     StopReason as AwsStopReason, TokenUsage, ToolInputSchema, ToolUseBlockDelta, ToolUseBlockStart,
 };
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_runtime_api::http::StatusCode;
+use aws_smithy_types::body::SdkBody;
+use aws_smithy_types::error::ErrorMetadata;
 use aws_smithy_types::{Blob, Document};
 use serde_json::json;
 
 use super::bedrock::{
-    BedrockStreamState, MAX_CACHE_POINTS_PER_REQUEST, build_thinking_document, build_tool_config,
-    convert_to_sdk_messages,
+    BedrockStreamState, ERROR_BODY_LIMIT, MAX_CACHE_POINTS_PER_REQUEST, RequestFailure,
+    build_thinking_document, build_tool_config, convert_to_sdk_messages, describe_request_failure,
 };
 use super::{LLMEvent, LLMMessage, StopReason, ToolCall};
 use crate::media::{ContentPart, MediaData};
@@ -434,4 +442,271 @@ fn stream_state_maps_text_tool_thinking_usage_and_raw() -> anyhow::Result<()> {
         json!({"type": "thinking", "thinking": "think", "signature": "sig", "redacted_content": ["AQID"]})
     );
     Ok(())
+}
+
+const FAILURE_MODEL: &str = "amazon.ergo-1.0";
+const FAILURE_REGION: &str = "us-east-1";
+
+fn error_response(status: u16, request_id: Option<&'static str>, body: SdkBody) -> HttpResponse {
+    let status = StatusCode::try_from(status).expect("test status code is in range");
+    let mut response = HttpResponse::new(status, body);
+    if let Some(request_id) = request_id {
+        let previous = response
+            .headers_mut()
+            .insert("x-amzn-requestid", request_id);
+        assert!(previous.is_none(), "the request id header must be new");
+    }
+    response
+}
+
+fn empty_response(status: u16, request_id: Option<&'static str>) -> HttpResponse {
+    error_response(status, request_id, SdkBody::empty())
+}
+
+fn validation_error(message: &str) -> ConverseStreamError {
+    ConverseStreamError::ValidationException(
+        ValidationException::builder()
+            .message(message)
+            .meta(
+                ErrorMetadata::builder()
+                    .code("ValidationException")
+                    .message(message)
+                    .build(),
+            )
+            .build(),
+    )
+}
+
+fn describe(
+    error: &SdkError<ConverseStreamError, HttpResponse>,
+    response: Option<&HttpResponse>,
+) -> RequestFailure {
+    describe_request_failure(error, response, FAILURE_MODEL, FAILURE_REGION)
+}
+
+#[test]
+fn service_error_names_code_status_request_id_and_message() {
+    let error = SdkError::service_error(
+        validation_error("The provided model identifier is invalid."),
+        empty_response(400, Some("abc")),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(
+        failure.message,
+        "ValidationException (HTTP 400, request id abc): The provided model identifier is invalid."
+    );
+    assert_eq!(failure.code.as_deref(), Some("ValidationException"));
+    assert_eq!(failure.http_status, Some(400));
+    assert_eq!(failure.request_id.as_deref(), Some("abc"));
+}
+
+#[test]
+fn service_error_without_request_id_prints_status_only() {
+    let error = SdkError::service_error(
+        validation_error("The provided model identifier is invalid."),
+        empty_response(400, None),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(
+        failure.message,
+        "ValidationException (HTTP 400): The provided model identifier is invalid."
+    );
+    assert_eq!(failure.request_id, None);
+}
+
+#[test]
+fn service_error_with_unknown_code_keeps_the_code() {
+    let error = SdkError::service_error(
+        ConverseStreamError::generic(
+            ErrorMetadata::builder()
+                .code("GatewayTimeout")
+                .message("gateway gave up")
+                .build(),
+        ),
+        empty_response(504, Some("req-9")),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(
+        failure.message,
+        "GatewayTimeout (HTTP 504, request id req-9): gateway gave up"
+    );
+    assert_eq!(failure.code.as_deref(), Some("GatewayTimeout"));
+}
+
+#[test]
+fn service_error_without_metadata_message_uses_the_typed_error_display() {
+    let error = SdkError::service_error(
+        ConverseStreamError::ValidationException(
+            ValidationException::builder()
+                .message("no metadata message")
+                .build(),
+        ),
+        empty_response(400, None),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(
+        failure.message,
+        "service error (HTTP 400): ValidationException: no metadata message"
+    );
+    assert_eq!(failure.code, None);
+}
+
+#[test]
+fn request_id_comes_from_the_alternate_header_case_insensitively() {
+    let mut response = empty_response(400, None);
+    let previous = response.headers_mut().insert("X-Amz-Request-Id", "alt-id");
+    assert!(previous.is_none(), "the request id header must be new");
+    let error = SdkError::service_error(validation_error("bad request"), response);
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(failure.request_id.as_deref(), Some("alt-id"));
+}
+
+#[test]
+fn dispatch_failure_prints_the_source_chain_and_the_target() {
+    let error: SdkError<ConverseStreamError, HttpResponse> =
+        SdkError::dispatch_failure(ConnectorError::other(Box::from("dns lookup failed"), None));
+
+    let failure = describe(&error, None);
+
+    assert_eq!(
+        failure.message,
+        "dispatch failure: other: dns lookup failed (model=amazon.ergo-1.0, region=us-east-1)"
+    );
+    assert_eq!(failure.code, None);
+    assert_eq!(failure.http_status, None);
+    assert_eq!(failure.request_id, None);
+}
+
+#[test]
+fn timeout_prints_the_target() {
+    let error: SdkError<ConverseStreamError, HttpResponse> =
+        SdkError::timeout_error("the request took too long");
+
+    let failure = describe(&error, None);
+
+    assert_eq!(
+        failure.message,
+        "request timed out (model=amazon.ergo-1.0, region=us-east-1)"
+    );
+}
+
+#[test]
+fn construction_failure_prints_the_source_chain_and_the_target() {
+    let error: SdkError<ConverseStreamError, HttpResponse> =
+        SdkError::construction_failure("invalid endpoint url");
+
+    let failure = describe(&error, None);
+
+    assert_eq!(
+        failure.message,
+        "failed to construct request: invalid endpoint url (model=amazon.ergo-1.0, region=us-east-1)"
+    );
+}
+
+#[test]
+fn response_error_prints_the_body_on_one_line() {
+    let error: SdkError<ConverseStreamError, HttpResponse> = SdkError::response_error(
+        "invalid json",
+        error_response(
+            502,
+            Some("req-2"),
+            SdkBody::from("{\n  \"message\": \"boom\"\n}"),
+        ),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(
+        failure.message,
+        "unmodeled response (HTTP 502, request id req-2): { \"message\": \"boom\" }"
+    );
+    assert_eq!(failure.code, None);
+}
+
+#[test]
+fn response_error_truncates_a_long_body() {
+    let body = "a".repeat(ERROR_BODY_LIMIT + 976);
+    let error: SdkError<ConverseStreamError, HttpResponse> = SdkError::response_error(
+        "invalid json",
+        error_response(500, None, SdkBody::from(body)),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    let expected = format!(
+        "unmodeled response (HTTP 500): {} ... [truncated at {ERROR_BODY_LIMIT} bytes]",
+        "a".repeat(ERROR_BODY_LIMIT)
+    );
+    assert_eq!(failure.message, expected);
+}
+
+#[test]
+fn response_error_reports_a_body_that_is_not_utf8() {
+    let error: SdkError<ConverseStreamError, HttpResponse> = SdkError::response_error(
+        "invalid json",
+        error_response(500, None, SdkBody::from(vec![0xde, 0xad, 0xfe])),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(
+        failure.message,
+        "unmodeled response (HTTP 500): body is not valid UTF-8: 3 bytes, first 32 bytes: de ad fe"
+    );
+}
+
+#[test]
+fn response_error_reports_an_incomplete_character_below_the_cap_as_invalid() {
+    let error: SdkError<ConverseStreamError, HttpResponse> = SdkError::response_error(
+        "invalid json",
+        error_response(500, None, SdkBody::from(vec![b'a', b'b', b'c', 0xe2, 0x82])),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    assert_eq!(
+        failure.message,
+        "unmodeled response (HTTP 500): body is not valid UTF-8: 5 bytes, first 32 bytes: 61 62 63 e2 82"
+    );
+}
+
+#[test]
+fn response_error_keeps_a_character_that_the_cap_splits() {
+    let mut body = "a".repeat(ERROR_BODY_LIMIT - 1);
+    body.push('\u{e9}');
+    let error: SdkError<ConverseStreamError, HttpResponse> = SdkError::response_error(
+        "invalid json",
+        error_response(500, None, SdkBody::from(body)),
+    );
+
+    let failure = describe(&error, error.raw_response());
+
+    let expected = format!(
+        "unmodeled response (HTTP 500): {} ... [truncated at {ERROR_BODY_LIMIT} bytes]",
+        "a".repeat(ERROR_BODY_LIMIT - 1)
+    );
+    assert_eq!(failure.message, expected);
+}
+
+#[test]
+fn response_error_without_a_response_reports_the_body_as_unavailable() {
+    let error: SdkError<ConverseStreamError, HttpResponse> =
+        SdkError::response_error("connection reset", empty_response(200, None));
+
+    let failure = describe(&error, None);
+
+    assert_eq!(
+        failure.message,
+        "unmodeled response: body unavailable: no HTTP response"
+    );
 }

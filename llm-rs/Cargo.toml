@@ -19,6 +19,7 @@ llm-rs-macros = { path = "../llm-rs-macros" }
 tcode-encoding = { path = "../tcode-encoding" }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-bedrockruntime = "1"
+aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 base64 = "0.23"
 chrono = "0.4"
