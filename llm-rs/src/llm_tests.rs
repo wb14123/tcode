@@ -293,6 +293,17 @@ mod tests {
         assert!(!is_manual_only_model("gpt-5"));
     }
 
+    // ======== model_max_output_tokens ========
+
+    #[test]
+    fn model_max_output_tokens_amazon_ergo() {
+        use crate::llm::model_max_output_tokens;
+        // Every cross-region inference profile of Ergo has the same limit.
+        assert_eq!(model_max_output_tokens("amazon.ergo-1.0"), 131_072);
+        assert_eq!(model_max_output_tokens("us.amazon.ergo-1.0"), 131_072);
+        assert_eq!(model_max_output_tokens("global.amazon.ergo-1.0"), 131_072);
+    }
+
     // ======== ToolCall serde ========
 
     #[test]

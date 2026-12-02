@@ -194,6 +194,11 @@ pub(crate) fn model_max_output_tokens(model: &str) -> u32 {
         return 16_000;
     }
 
+    // Amazon Ergo (128K max output over a 1M token context)
+    if model.contains("amazon.ergo") {
+        return 131_072;
+    }
+
     // --- Provider-based fallbacks for unrecognised models ---
 
     if model.contains("claude") {
