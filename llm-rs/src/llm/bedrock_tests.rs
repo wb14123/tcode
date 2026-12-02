@@ -21,8 +21,9 @@ use serde_json::json;
 use super::bedrock::{
     BedrockStreamState, ERROR_BODY_LIMIT, MAX_CACHE_POINTS_PER_REQUEST, RequestFailure,
     build_thinking_document, build_tool_config, convert_to_sdk_messages, describe_request_failure,
+    reasoning_request_fields,
 };
-use super::{LLMEvent, LLMMessage, StopReason, ToolCall};
+use super::{ChatOptions, LLMEvent, LLMMessage, ReasoningEffort, StopReason, ToolCall};
 use crate::media::{ContentPart, MediaData};
 use crate::tool::Tool;
 
@@ -71,7 +72,7 @@ fn cache_points_are_capped_and_prefer_recent_user_messages() -> anyhow::Result<(
         LLMMessage::User(vec![ContentPart::Text("u5".to_string())]),
     ];
 
-    let converted = convert_to_sdk_messages(&msgs, &None)?;
+    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
     let system_cache_points = converted
         .system
         .as_deref()
@@ -91,6 +92,36 @@ fn cache_points_are_capped_and_prefer_recent_user_messages() -> anyhow::Result<(
 }
 
 #[test]
+fn ergo_conversion_keeps_only_system_cache_point() -> anyhow::Result<()> {
+    let msgs = vec![
+        LLMMessage::System("system prompt".to_string()),
+        LLMMessage::User(vec![ContentPart::Text("u1".to_string())]),
+        LLMMessage::Assistant {
+            content: "a1".to_string(),
+            tool_calls: vec![],
+            raw: None,
+        },
+        LLMMessage::User(vec![ContentPart::Text("u2".to_string())]),
+    ];
+
+    let converted = convert_to_sdk_messages(&msgs, &None, false)?;
+    let system_cache_points = converted
+        .system
+        .as_deref()
+        .map(system_cache_point_count)
+        .unwrap_or_default();
+    let message_cache_points: Vec<usize> = converted
+        .messages
+        .iter()
+        .map(|message| cache_point_count(message.content()))
+        .collect();
+
+    assert_eq!(system_cache_points, 1);
+    assert!(message_cache_points.iter().all(|&count| count == 0));
+    Ok(())
+}
+
+#[test]
 fn raw_assistant_content_round_trips_tool_use_and_thinking() -> anyhow::Result<()> {
     let raw = json!({
         "content": [
@@ -105,7 +136,7 @@ fn raw_assistant_content_round_trips_tool_use_and_thinking() -> anyhow::Result<(
         raw: Some(raw),
     }];
 
-    let converted = convert_to_sdk_messages(&msgs, &None)?;
+    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
     let content = converted.messages[0].content();
     assert!(matches!(&content[0], ContentBlock::Text(text) if text == "hello"));
     assert!(
@@ -128,7 +159,7 @@ fn raw_redacted_reasoning_round_trips_as_bedrock_redacted_content() -> anyhow::R
         raw: Some(raw),
     }];
 
-    let converted = convert_to_sdk_messages(&msgs, &None)?;
+    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
     let content = converted.messages[0].content();
     assert!(matches!(&content[0], ContentBlock::ReasoningContent(
         aws_sdk_bedrockruntime::types::ReasoningContentBlock::RedactedContent(blob)
@@ -151,7 +182,7 @@ fn tool_result_and_document_messages_convert_to_bedrock_blocks() -> anyhow::Resu
         },
     ];
 
-    let converted = convert_to_sdk_messages(&msgs, &Some(dir))?;
+    let converted = convert_to_sdk_messages(&msgs, &Some(dir), true)?;
     let user_content = converted.messages[0].content();
     assert!(matches!(&user_content[0], ContentBlock::Text(text) if text == "Document attached."));
     assert!(
@@ -200,7 +231,7 @@ fn adjacent_tool_results_are_grouped_into_one_user_message() -> anyhow::Result<(
         },
     ];
 
-    let converted = convert_to_sdk_messages(&msgs, &None)?;
+    let converted = convert_to_sdk_messages(&msgs, &None, true)?;
     assert_eq!(converted.messages.len(), 2);
     let tool_result_blocks: Vec<_> = converted.messages[1]
         .content()
@@ -260,6 +291,98 @@ fn thinking_document_uses_expected_budget_shape() -> anyhow::Result<()> {
         thinking.get("budget_tokens"),
         Some(Document::Number(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn ergo_reasoning_fields_use_top_level_reasoning_effort() -> anyhow::Result<()> {
+    let options = ChatOptions {
+        reasoning_effort: Some(ReasoningEffort::XHigh),
+        ..ChatOptions::default()
+    };
+    let (fields, max_tokens) = reasoning_request_fields("global.amazon.ergo-1.0", &options);
+
+    let Some(Document::Object(root)) = fields else {
+        anyhow::bail!("ergo reasoning fields should be an object");
+    };
+    let Some(Document::Object(reasoning)) = root.get("reasoning") else {
+        anyhow::bail!("reasoning key should contain an object");
+    };
+    assert_eq!(
+        reasoning.get("effort"),
+        Some(&Document::String("xhigh".to_string()))
+    );
+    assert_eq!(
+        reasoning.get("summary"),
+        Some(&Document::String("detailed".to_string()))
+    );
+    assert!(!root.contains_key("thinking"));
+    assert!(!root.contains_key("output_config"));
+    assert_eq!(max_tokens, 131_072);
+    Ok(())
+}
+
+#[test]
+fn ergo_minimal_effort_maps_down_to_low() -> anyhow::Result<()> {
+    let options = ChatOptions {
+        reasoning_effort: Some(ReasoningEffort::Minimal),
+        ..ChatOptions::default()
+    };
+    let (fields, _) = reasoning_request_fields("us.amazon.ergo-1.0", &options);
+
+    let Some(Document::Object(root)) = fields else {
+        anyhow::bail!("ergo reasoning fields should be an object");
+    };
+    let Some(Document::Object(reasoning)) = root.get("reasoning") else {
+        anyhow::bail!("reasoning key should contain an object");
+    };
+    assert_eq!(
+        reasoning.get("effort"),
+        Some(&Document::String("low".to_string()))
+    );
+    Ok(())
+}
+
+#[test]
+fn claude_reasoning_fields_keep_adaptive_shape() -> anyhow::Result<()> {
+    let options = ChatOptions {
+        reasoning_effort: Some(ReasoningEffort::High),
+        ..ChatOptions::default()
+    };
+    let (fields, max_tokens) =
+        reasoning_request_fields("us.anthropic.claude-opus-4-6-v1", &options);
+
+    let Some(Document::Object(root)) = fields else {
+        anyhow::bail!("claude reasoning fields should be an object");
+    };
+    assert!(root.contains_key("thinking"));
+    assert!(root.contains_key("output_config"));
+    assert!(!root.contains_key("reasoning"));
+    assert_eq!(max_tokens, 128_000);
+    Ok(())
+}
+
+#[test]
+fn claude_45_reasoning_fields_use_manual_budget_shape() -> anyhow::Result<()> {
+    let options = ChatOptions {
+        reasoning_effort: Some(ReasoningEffort::High),
+        ..ChatOptions::default()
+    };
+    let (fields, max_tokens) =
+        reasoning_request_fields("us.anthropic.claude-opus-4-5-v1", &options);
+
+    let Some(Document::Object(root)) = fields else {
+        anyhow::bail!("claude 4.5 reasoning fields should be an object");
+    };
+    let Some(Document::Object(thinking)) = root.get("thinking") else {
+        anyhow::bail!("thinking key should contain an object");
+    };
+    assert_eq!(
+        thinking.get("type"),
+        Some(&Document::String("enabled".to_string()))
+    );
+    assert!(!root.contains_key("output_config"));
+    assert_eq!(max_tokens, 24_000 + 64_000);
     Ok(())
 }
 

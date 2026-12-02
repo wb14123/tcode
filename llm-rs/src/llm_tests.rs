@@ -293,6 +293,27 @@ mod tests {
         assert!(!is_manual_only_model("gpt-5"));
     }
 
+    #[test]
+    fn is_amazon_ergo_model_matches_all_profiles() {
+        use crate::llm::is_amazon_ergo_model;
+        assert!(is_amazon_ergo_model("amazon.ergo-1.0"));
+        assert!(is_amazon_ergo_model("us.amazon.ergo-1.0"));
+        assert!(is_amazon_ergo_model("global.amazon.ergo-1.0"));
+        assert!(!is_amazon_ergo_model("us.anthropic.claude-opus-4-6-v1"));
+        assert!(!is_amazon_ergo_model(""));
+    }
+
+    #[test]
+    fn as_ergo_effort_maps_minimal_to_low() {
+        use crate::llm::ReasoningEffort;
+        assert_eq!(ReasoningEffort::Minimal.as_ergo_effort(), "low");
+        assert_eq!(ReasoningEffort::Low.as_ergo_effort(), "low");
+        assert_eq!(ReasoningEffort::Medium.as_ergo_effort(), "medium");
+        assert_eq!(ReasoningEffort::High.as_ergo_effort(), "high");
+        assert_eq!(ReasoningEffort::XHigh.as_ergo_effort(), "xhigh");
+        assert_eq!(ReasoningEffort::Max.as_ergo_effort(), "max");
+    }
+
     // ======== model_max_output_tokens ========
 
     #[test]

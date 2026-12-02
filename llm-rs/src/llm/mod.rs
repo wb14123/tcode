@@ -114,6 +114,17 @@ impl ReasoningEffort {
         }
     }
 
+    /// Amazon Ergo effort string.
+    ///
+    /// Ergo accepts `low`, `medium`, `high`, `xhigh`, and `max`. It rejects
+    /// `minimal` and `none`, so `Minimal` maps down to `low`.
+    pub fn as_ergo_effort(&self) -> &'static str {
+        match self {
+            ReasoningEffort::Minimal => "low",
+            other => other.as_str(),
+        }
+    }
+
     /// Claude/Bedrock manual-mode thinking token budget.
     pub fn as_claude_budget(&self) -> u32 {
         match self {
@@ -138,6 +149,14 @@ pub(crate) fn is_manual_only_model(model: &str) -> bool {
     model.contains("claude-opus-4-5")
         || model.contains("claude-sonnet-4-5")
         || model.contains("claude-haiku-4-5")
+}
+
+/// Returns true when `model` is an Amazon Ergo model.
+///
+/// Matches the base model ID and the supported inference profiles
+/// (`amazon.ergo-1.0`, `us.amazon.ergo-1.0`, `global.amazon.ergo-1.0`).
+pub(crate) fn is_amazon_ergo_model(model: &str) -> bool {
+    model.contains("amazon.ergo")
 }
 
 /// Returns the API-enforced maximum output token limit for a given model.
@@ -195,7 +214,7 @@ pub(crate) fn model_max_output_tokens(model: &str) -> u32 {
     }
 
     // Amazon Ergo (128K max output over a 1M token context)
-    if model.contains("amazon.ergo") {
+    if is_amazon_ergo_model(model) {
         return 131_072;
     }
 

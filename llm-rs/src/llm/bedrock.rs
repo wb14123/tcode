@@ -26,7 +26,7 @@ use tokio_stream::Stream;
 
 use super::{
     ChatOptions, LLM, LLMEvent, LLMMessage, ModelInfo, ReasoningEffort, StopReason, ToolCall,
-    is_manual_only_model, model_max_output_tokens,
+    is_amazon_ergo_model, is_manual_only_model, model_max_output_tokens,
 };
 use crate::media::ContentPart;
 use crate::tool::{self, Tool};
@@ -178,6 +178,70 @@ fn build_adaptive_thinking_document(effort_str: &str) -> Document {
             )])),
         ),
     ]))
+}
+
+/// Build the additionalModelRequestFields document for Amazon Ergo.
+///
+/// Ergo always reasons. Its Converse reasoning shape is a top-level
+/// `reasoning` object with `effort` and `summary`. The `summary` field asks
+/// the model to return visible reasoning text; `detailed` selects the most
+/// verbose summary it supports. Without it the response contains only
+/// redacted/encrypted reasoning.
+fn build_ergo_reasoning_document(effort_str: &str) -> Document {
+    Document::Object(HashMap::from([(
+        "reasoning".to_string(),
+        Document::Object(HashMap::from([
+            (
+                "effort".to_string(),
+                Document::String(effort_str.to_string()),
+            ),
+            (
+                "summary".to_string(),
+                Document::String("detailed".to_string()),
+            ),
+        ])),
+    )]))
+}
+
+/// Select the model-specific reasoning request fields and output token limit.
+///
+/// Claude models use adaptive thinking, older Claude 4.5 models use the manual
+/// budget shape, and Amazon Ergo uses its own `reasoning` object.
+pub(super) fn reasoning_request_fields(
+    model: &str,
+    options: &ChatOptions,
+) -> (Option<Document>, u32) {
+    let default_output_limit = model_max_output_tokens(model);
+
+    if is_amazon_ergo_model(model) {
+        let effort = options
+            .reasoning_effort
+            .as_ref()
+            .unwrap_or(&ReasoningEffort::XHigh)
+            .as_ergo_effort();
+        let max_tokens = options.max_tokens.unwrap_or(default_output_limit);
+        return (Some(build_ergo_reasoning_document(effort)), max_tokens);
+    }
+
+    if is_manual_only_model(model) {
+        let budget = thinking_budget(options);
+        let max_tokens = match (budget, options.max_tokens) {
+            (_, Some(user_max)) => user_max,
+            (Some(b), None) => b + default_output_limit,
+            (None, None) => default_output_limit,
+        };
+        (budget.map(build_thinking_document), max_tokens)
+    } else {
+        let effort = options
+            .reasoning_effort
+            .as_ref()
+            .unwrap_or(&ReasoningEffort::XHigh);
+        let max_tokens = options.max_tokens.unwrap_or(default_output_limit);
+        (
+            Some(build_adaptive_thinking_document(effort.as_str())),
+            max_tokens,
+        )
+    }
 }
 
 pub(super) fn build_tool_config(tools: &[Arc<Tool>]) -> Result<Option<ToolConfiguration>> {
@@ -437,9 +501,15 @@ fn flush_pending_tool_results(
     )
 }
 
+/// Convert conversation messages into Bedrock Converse messages.
+///
+/// `message_cache_points` controls cache points on user messages. Amazon Ergo
+/// rejects cache points in some message positions, so the caller disables them
+/// for Ergo. The system-prompt cache point is always kept.
 pub(super) fn convert_to_sdk_messages(
     msgs: &[LLMMessage],
     media_dir: &Option<PathBuf>,
+    message_cache_points: bool,
 ) -> Result<ConvertedMessages> {
     let mut system = Vec::new();
     let mut messages = Vec::new();
@@ -529,15 +599,17 @@ pub(super) fn convert_to_sdk_messages(
         cache_points_used += 1;
     }
 
-    for message in messages.iter_mut().rev() {
-        if cache_points_used >= MAX_CACHE_POINTS_PER_REQUEST {
-            break;
-        }
-        if matches!(&message.role, ConversationRole::User) {
-            message
-                .content
-                .push(ContentBlock::CachePoint(cache_point()?));
-            cache_points_used += 1;
+    if message_cache_points {
+        for message in messages.iter_mut().rev() {
+            if cache_points_used >= MAX_CACHE_POINTS_PER_REQUEST {
+                break;
+            }
+            if matches!(&message.role, ConversationRole::User) {
+                message
+                    .content
+                    .push(ContentBlock::CachePoint(cache_point()?));
+                cache_points_used += 1;
+            }
         }
     }
 
@@ -780,6 +852,8 @@ pub(super) struct BedrockStreamState {
     output_tokens: i32,
     cache_creation_input_tokens: i32,
     cache_read_input_tokens: i32,
+    /// Bedrock's Converse API does not report reasoning tokens separately;
+    /// they are included in `output_tokens`. This stays 0 by design.
     reasoning_tokens: i32,
     stop_reason: StopReason,
     text_blocks: HashMap<usize, String>,
@@ -1021,7 +1095,11 @@ impl LLM for Bedrock {
         };
         let tool_config = self.cached_tool_defs.clone();
         let media_dir = self.media_dir.clone();
-        let converted = match convert_to_sdk_messages(msgs, &media_dir) {
+        let converted = match convert_to_sdk_messages(
+            msgs,
+            &media_dir,
+            !is_amazon_ergo_model(model.as_str()),
+        ) {
             Ok(converted) => converted,
             Err(e) => {
                 return Box::pin(stream! {
@@ -1030,25 +1108,7 @@ impl LLM for Bedrock {
             }
         };
 
-        let is_manual = is_manual_only_model(model.as_str());
-        let (additional_fields, max_tokens) = if !is_manual {
-            let effort = options
-                .reasoning_effort
-                .as_ref()
-                .unwrap_or(&ReasoningEffort::XHigh);
-            let mt = options
-                .max_tokens
-                .unwrap_or_else(|| model_max_output_tokens(model.as_str()));
-            (Some(build_adaptive_thinking_document(effort.as_str())), mt)
-        } else {
-            let budget = thinking_budget(options);
-            let mt = match (budget, options.max_tokens) {
-                (_, Some(user_max)) => user_max,
-                (Some(b), None) => b + model_max_output_tokens(model.as_str()),
-                (None, None) => model_max_output_tokens(model.as_str()),
-            };
-            (budget.map(build_thinking_document), mt)
-        };
+        let (additional_fields, max_tokens) = reasoning_request_fields(model.as_str(), options);
         let inference_config = InferenceConfiguration::builder()
             .max_tokens(i32::try_from(max_tokens).unwrap_or(i32::MAX))
             .build();
