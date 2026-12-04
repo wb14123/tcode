@@ -372,6 +372,25 @@ fn write_meta(dir: &Path, name: Option<&str>, description: &str, created_at: u64
     Ok(())
 }
 
+fn write_meta_with_cwd(
+    dir: &Path,
+    name: Option<&str>,
+    description: &str,
+    created_at: u64,
+    cwd: &str,
+) -> Result<()> {
+    let meta = SessionMeta {
+        description: Some(description.to_string()),
+        created_at: Some(created_at),
+        last_active_at: None,
+        mode: SessionMode::Normal,
+        cwd: Some(cwd.to_string()),
+        name: name.map(str::to_string),
+    };
+    fs::write(dir.join("session-meta.json"), serde_json::to_vec(&meta)?)?;
+    Ok(())
+}
+
 fn session_change(worker: &mut DashWorker, session_id: &str, path: &Path) -> Result<()> {
     worker.handle_event(WatchEvent {
         source: worker
@@ -617,6 +636,57 @@ async fn worker_discovers_sorted_snapshots_and_ignores_unindexed_sessions() -> R
     assert_eq!(first.tmux_target, Some(target()));
     assert!(first.subagents.is_empty());
     worker.finish().await
+}
+
+#[tokio::test]
+async fn worker_sorts_sessions_by_project_then_created_at() -> Result<()> {
+    let dir = TestDir::new()?;
+    let live = dir.path().join("live");
+    for (id, cwd, created_at) in [
+        ("00000001", Some("/proj/b"), 10),
+        ("00000002", Some("/proj/a"), 20),
+        ("00000003", Some("/proj/a"), 10),
+        ("00000004", None, 1),
+        ("00000005", None, 0),
+    ] {
+        let session = session(dir.path(), id, "Ready", created_at)?;
+        if let Some(cwd) = cwd {
+            write_meta_with_cwd(&session, Some(id), "Initial description", created_at, cwd)?;
+        }
+        register_live_link_at(&live, &session)?;
+    }
+    let mut worker = DashWorker::new(live.clone(), worker_config())?;
+    assert!(worker.watch_live());
+    worker.discover();
+    let update = worker.update();
+    assert_eq!(
+        update
+            .snapshots
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["00000003", "00000002", "00000001", "00000005", "00000004"]
+    );
+    assert_eq!(update.snapshots[0].cwd.as_deref(), Some("/proj/a"));
+    assert_eq!(update.snapshots[3].cwd, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_snapshot_copies_cwd_from_metadata() -> Result<()> {
+    let dir = TestDir::new()?;
+    let live = dir.path().join("live");
+    let cwd = "/home/user/proj/tcode";
+    let session = session(dir.path(), "00000001", "Ready", 1)?;
+    write_meta_with_cwd(&session, Some("Build server"), "Build it", 1, cwd)?;
+    register_live_link_at(&live, &session)?;
+    let mut worker = DashWorker::new(live, worker_config())?;
+    assert!(worker.watch_live());
+    worker.discover();
+    let update = worker.update();
+    assert_eq!(update.snapshots.len(), 1);
+    assert_eq!(update.snapshots[0].cwd.as_deref(), Some(cwd));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1648,6 +1718,7 @@ fn ui_session(id: &str, state: SessionState) -> SessionSnapshot {
     SessionSnapshot {
         session_id: id.to_string(),
         name: None,
+        cwd: None,
         description: "Investigate the cache".to_string(),
         created_at: 0,
         state,
@@ -1655,6 +1726,11 @@ fn ui_session(id: &str, state: SessionState) -> SessionSnapshot {
         tmux_target: None,
         subagents: Vec::new(),
     }
+}
+
+fn with_cwd(mut session: SessionSnapshot, cwd: &str) -> SessionSnapshot {
+    session.cwd = Some(cwd.to_string());
+    session
 }
 
 fn ui_agent(id: &str, status: NodeStatus, children: Vec<SubagentSnapshot>) -> SubagentSnapshot {
@@ -2299,22 +2375,122 @@ fn ui_render_session_labels_markers_and_empty_agent_description() -> Result<()> 
     session.subagents[0].description.clear();
     let mut state = DashState::default();
     state.apply_update(ui_update(vec![session]), now);
+    let expanded = screen_text(&row_screen(&state, 0, 100, now)?, 0);
+    assert!(expanded.starts_with("[-]"), "{expanded:?}");
     assert!(
-        screen_text(&row_screen(&state, 0, 100, now)?, 0)
-            .starts_with("[-] [Build server (00000001)]  Investigate")
+        expanded.contains("[Build server (00000001)]  Investigate the cache"),
+        "{expanded:?}"
     );
     assert!(screen_text(&row_screen(&state, 1, 100, now)?, 0).contains("[agent] parent"));
     press(&mut state, KeyCode::Char(' '), now);
+    let collapsed = screen_text(&row_screen(&state, 0, 100, now)?, 0);
+    assert!(collapsed.starts_with("[+]"), "{collapsed:?}");
     assert!(
-        screen_text(&row_screen(&state, 0, 100, now)?, 0)
-            .starts_with("[+] [Build server (00000001)]")
+        collapsed.contains("[Build server (00000001)]"),
+        "{collapsed:?}"
     );
     state.apply_update(
         ui_update(vec![ui_session("00000001", SessionState::Ready)]),
         now,
     );
     let plain = screen_text(&row_screen(&state, 0, 100, now)?, 0);
-    assert!(plain.starts_with("    [00000001]  Investigate"));
+    assert!(
+        plain.trim_start().starts_with("[00000001]  Investigate"),
+        "{plain:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_render_shows_bracketed_project_path_before_label() -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let mut session = with_cwd(
+        ui_session("00000001", SessionState::Running),
+        "/home/user/proj/tcode",
+    );
+    session.name = Some("Build server".to_string());
+    let mut state = DashState::default();
+    state.apply_update(ui_update(vec![session]), now);
+    let buffer = row_screen(&state, 0, 100, now)?;
+    let row = screen_text(&buffer, 0);
+    assert!(row.starts_with("    [/home/user/proj/tcode]"), "{row:?}");
+    let path_at = row
+        .find("[/home/user/proj/tcode]")
+        .context("Missing project path")?;
+    let name_at = row.find("Build server").context("Missing session name")?;
+    let id_at = row.find("(00000001)").context("Missing session id")?;
+    assert!(path_at < name_at, "{row:?}");
+    assert!(path_at < id_at, "{row:?}");
+    assert_eq!(buffer[(4, 0)].fg, Color::LightBlue);
+    Ok(())
+}
+
+#[test]
+fn ui_render_truncates_project_path_from_start() -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let long = "/home/user/projects/very-long-project-name/tcode/crates/dashboard";
+    let mut session = with_cwd(ui_session("00000001", SessionState::Running), long);
+    session.name = Some("Build server".to_string());
+    let mut state = DashState::default();
+    state.apply_update(ui_update(vec![session]), now);
+    let row = screen_text(&row_screen(&state, 0, 60, now)?, 0);
+    assert!(row.contains("[..."), "{row:?}");
+    assert!(row.contains("dashboard]"), "{row:?}");
+    assert!(!row.contains("/home/user"), "{row:?}");
+    assert!(!row.contains("very-long-project-name"), "{row:?}");
+    Ok(())
+}
+
+#[test]
+fn ui_render_omits_project_path_when_cwd_missing() -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let mut without_path = DashState::default();
+    let mut session = ui_session("00000001", SessionState::Ready);
+    session.name = Some("Build server".to_string());
+    without_path.apply_update(ui_update(vec![session]), now);
+    let row = screen_text(&row_screen(&without_path, 0, 100, now)?, 0);
+
+    let mut with_path = DashState::default();
+    let mut session = with_cwd(
+        ui_session("00000002", SessionState::Ready),
+        "/home/user/proj/tcode",
+    );
+    session.name = Some("Build server".to_string());
+    with_path.apply_update(ui_update(vec![session]), now);
+    let path_row = screen_text(&row_screen(&with_path, 0, 100, now)?, 0);
+
+    let label_at = row.find("[Build server").context("Missing session label")?;
+    assert_eq!(
+        label_at,
+        path_row
+            .find("[Build server")
+            .context("Missing session label on the path row")?
+    );
+    assert!(row[4..label_at].trim().is_empty(), "{row:?}");
+    assert!(row.contains("Investigate the cache"), "{row:?}");
+    assert!(!row.contains("..."), "{row:?}");
+    Ok(())
+}
+
+#[test]
+fn ui_render_agent_rows_have_no_project_path() -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let mut session = with_cwd(
+        ui_session("00000001", SessionState::Running),
+        "/home/user/proj/tcode",
+    );
+    session.subagents = vec![ui_agent("parent", NodeStatus::Running, Vec::new())];
+    let mut state = DashState::default();
+    state.apply_update(ui_update(vec![session]), now);
+    let session_row = screen_text(&row_screen(&state, 0, 100, now)?, 0);
+    assert!(
+        session_row.contains("[/home/user/proj/tcode]"),
+        "{session_row:?}"
+    );
+    let agent_row = screen_text(&row_screen(&state, 1, 100, now)?, 0);
+    assert!(agent_row.contains("[agent] Task parent"), "{agent_row:?}");
+    assert!(!agent_row.contains("/home/user"), "{agent_row:?}");
+    assert!(!agent_row.contains("proj"), "{agent_row:?}");
     Ok(())
 }
 

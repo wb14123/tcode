@@ -259,6 +259,7 @@ pub(crate) enum SessionState {
 pub(crate) struct SessionSnapshot {
     pub session_id: String,
     pub name: Option<String>,
+    pub cwd: Option<String>,
     pub description: String,
     pub created_at: u64,
     pub state: SessionState,
@@ -385,6 +386,7 @@ impl SessionRuntime {
         SessionSnapshot {
             session_id: self.session_id.clone(),
             name: self.meta.as_ref().and_then(|meta| meta.name.clone()),
+            cwd: self.meta.as_ref().and_then(|meta| meta.cwd.clone()),
             description: self
                 .meta
                 .as_ref()
@@ -931,8 +933,11 @@ impl DashWorker {
             .map(SessionRuntime::snapshot)
             .collect();
         snapshots.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
+            a.cwd
+                .is_none()
+                .cmp(&b.cwd.is_none())
+                .then_with(|| a.cwd.cmp(&b.cwd))
+                .then_with(|| a.created_at.cmp(&b.created_at))
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
         let missing: Vec<_> = self
@@ -1395,12 +1400,46 @@ fn agent_status(status: &NodeStatus) -> (&'static str, Color) {
     }
 }
 
+const MAX_PATH_WIDTH: usize = 32;
+
+/// Bracketed project path field of a fixed width, so that the session label
+/// starts at the same column on every row.
+///
+/// A shortened field keeps the end of the path because that end holds the
+/// folder name. A session without a path leaves the field blank.
+fn project_path_field(cwd: Option<&str>, budget: usize) -> Line<'static> {
+    let style = Style::default().fg(Color::LightBlue);
+    let mut line = match cwd.map(single_line).filter(|text| !text.is_empty()) {
+        None => Line::default(),
+        Some(text) => {
+            let full = Line::from(Span::styled(text.clone(), style));
+            if display_width(&full) + 2 <= budget {
+                Line::from(Span::styled(format!("[{text}]"), style))
+            } else {
+                let shown = budget.saturating_sub(5);
+                let offset = display_width(&full).saturating_sub(shown);
+                let mut line =
+                    Line::from(vec![Span::styled("[", style), Span::styled("...", style)]);
+                line.spans.extend(slice_line(&full, offset, shown).spans);
+                line.spans.push(Span::styled("]", style));
+                line
+            }
+        }
+    };
+    line.spans.push(Span::raw(
+        " ".repeat(budget.saturating_sub(display_width(&line))),
+    ));
+    line
+}
+
 pub(crate) fn render_row(
     row: &VisibleRow<'_>,
     state: &DashState,
     width: usize,
     now: Instant,
 ) -> ListItem<'static> {
+    let field_width = width.min(12);
+    let left_width = width - field_width;
     let (left, description, description_style, label, mut status_style) =
         if let Some(agent) = row.agent {
             let style = Style::default().fg(if agent.status.is_running() {
@@ -1432,10 +1471,9 @@ pub(crate) fn render_row(
             } else {
                 "[-] "
             };
-            let mut spans = vec![
-                Span::styled(marker, Style::default().fg(Color::DarkGray)),
-                Span::styled("[", Style::default().fg(Color::Cyan)),
-            ];
+            let marker_span = Span::styled(marker, Style::default().fg(Color::DarkGray));
+            let marker_width = marker.len();
+            let mut spans = vec![Span::styled("[", Style::default().fg(Color::Cyan))];
             if let Some(name) = &session.name {
                 spans.push(Span::styled(
                     single_line(name),
@@ -1454,17 +1492,36 @@ pub(crate) fn render_row(
                 ));
             }
             spans.push(Span::styled("]", Style::default().fg(Color::Cyan)));
+            let label_line = Line::from(spans);
+            // The path column takes at most a third of the row. The label and
+            // the description keep the rest.
+            let path_budget = MAX_PATH_WIDTH.min(left_width / 3);
+            // Six columns hold "[", "...", one path character and "]".
+            let path_field =
+                (path_budget >= 6).then(|| project_path_field(session.cwd.as_deref(), path_budget));
+            let label_budget = match &path_field {
+                Some(field) => left_width
+                    .saturating_sub(marker_width)
+                    .saturating_sub(display_width(field))
+                    .saturating_sub(1),
+                None => left_width.saturating_sub(marker_width),
+            };
+            let mut left = Line::from(vec![marker_span]);
+            if let Some(field) = path_field {
+                left.spans.extend(field.spans);
+                left.spans.push(Span::raw(" "));
+            }
+            left.spans
+                .extend(slice_line(&label_line, 0, label_budget).spans);
             let (label, color) = session_status(session.state);
             (
-                Line::from(spans),
+                left,
                 session.description.as_str(),
                 Style::default(),
                 label,
                 Style::default().fg(color),
             )
         };
-    let field_width = width.min(12);
-    let left_width = width - field_width;
     let mut line = slice_line(&left, 0, left_width);
     let remaining = left_width.saturating_sub(display_width(&line));
     let gap = if row.agent.is_some() { 1 } else { 2 };
