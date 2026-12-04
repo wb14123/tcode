@@ -28,6 +28,18 @@ fn tree_markers_match_tool_and_subagent_events() {
 }
 
 #[test]
+fn tree_markers_match_assistant_completion_in_both_formats() {
+    for line in [
+        r#"{"AssistantMessageEnd":{"end_status":"Cancelled"}}"#,
+        r#"{"id":5,"msg":{"AssistantMessageEnd":{"end_status":"Failed"}}}"#,
+        r#"{"id":6,"msg":{"AssistantMessageEnd":{"end_status":"Timeout"}}}"#,
+    ] {
+        assert!(line_mentions_any(line, TREE_MARKERS));
+        assert!(!line_mentions_any(line, STALE_CLOSE_MARKERS));
+    }
+}
+
+#[test]
 fn tree_markers_skip_content_chunks() {
     let thinking = r#"{"id":3,"msg":{"AssistantThinkingChunk":{"content":"Let"}}}"#;
     assert!(!line_mentions_any(thinking, TREE_MARKERS));
@@ -45,6 +57,12 @@ fn escaped_json_content_does_not_cross_match_marker() {
     let line =
         r#"{"id":6,"msg":{"AssistantThinkingChunk":{"content":"about \"SubAgentStart\" events"}}}"#;
     assert!(!line_mentions_any(line, STALE_CLOSE_MARKERS));
+    assert!(!line_mentions_any(line, TREE_MARKERS));
+}
+
+#[test]
+fn assistant_completion_mention_in_content_is_skipped() {
+    let line = r#"{"id":7,"msg":{"AssistantMessageChunk":{"content":"about \"AssistantMessageEnd\" events"}}}"#;
     assert!(!line_mentions_any(line, TREE_MARKERS));
 }
 

@@ -1,17 +1,180 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use llm_rs::conversation::ConversationSummary;
 
+use crate::protocol::RuntimeOwnerKind;
 use crate::session::{
-    MAX_SESSION_NAME_CHARS, SessionMeta, SessionMode, clone_session_name,
+    LiveLinkCleanup, MAX_SESSION_NAME_CHARS, SessionMeta, SessionMode, clone_session_name,
     ensure_session_mode_initialized, is_valid_session_id, read_session_meta, read_session_mode,
-    record_session_cwd_if_missing, session_meta_from_summary, set_session_name,
+    record_session_cwd_if_missing, register_live_link_at, session_meta_from_summary,
+    set_session_name, should_register_live_link, unregister_live_link_at,
     update_session_meta_from_summary, validate_session_id, validate_session_path,
 };
 use crate::test_support::{TestDir, WarnCapture};
+
+#[test]
+fn live_link_has_session_id_target_and_private_directory() -> anyhow::Result<()> {
+    let dir = TestDir::new("session_live");
+    let session_dir = dir.path().join("sessions/abc123xy");
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir_all(&session_dir)?;
+
+    register_live_link_at(&live_dir, &session_dir)?;
+
+    let link = live_dir.join("abc123xy");
+    assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&link)?, session_dir);
+    assert_eq!(
+        std::fs::metadata(live_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    Ok(())
+}
+
+#[test]
+fn live_link_replaces_a_dangling_link() -> anyhow::Result<()> {
+    let dir = TestDir::new("session_live");
+    let session_dir = dir.path().join("sessions/abc123xy");
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir_all(&session_dir)?;
+    std::fs::create_dir(&live_dir)?;
+    let link = live_dir.join("abc123xy");
+    symlink(dir.path().join("missing"), &link)?;
+
+    register_live_link_at(&live_dir, &session_dir)?;
+    register_live_link_at(&live_dir, &session_dir)?;
+
+    assert_eq!(std::fs::read_link(link)?, session_dir);
+    Ok(())
+}
+
+#[test]
+fn live_link_removal_accepts_a_missing_link_and_directory() -> anyhow::Result<()> {
+    let dir = TestDir::new("session_live");
+    let session_dir = dir.path().join("abc123xy");
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir(&session_dir)?;
+    unregister_live_link_at(&live_dir, &session_dir)?;
+    register_live_link_at(&live_dir, &session_dir)?;
+
+    unregister_live_link_at(&live_dir, &session_dir)?;
+    unregister_live_link_at(&live_dir, &session_dir)?;
+
+    assert!(!live_dir.join("abc123xy").try_exists()?);
+    assert!(session_dir.is_dir());
+    Ok(())
+}
+
+#[test]
+fn live_link_registration_is_cli_only() {
+    assert!(should_register_live_link(RuntimeOwnerKind::Cli));
+    assert!(!should_register_live_link(RuntimeOwnerKind::Web));
+    assert!(!should_register_live_link(RuntimeOwnerKind::Serve));
+}
+
+#[test]
+fn live_link_cleanup_removes_the_link_on_normal_return() -> anyhow::Result<()> {
+    let dir = TestDir::new("session_live");
+    let session_dir = dir.path().join("abc123xy");
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir(&session_dir)?;
+    register_live_link_at(&live_dir, &session_dir)?;
+    {
+        let _cleanup = LiveLinkCleanup::new(live_dir.clone(), session_dir);
+        assert!(live_dir.join("abc123xy").try_exists()?);
+    }
+    assert!(!live_dir.join("abc123xy").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn live_link_cleanup_removes_the_link_on_early_error() -> anyhow::Result<()> {
+    let dir = TestDir::new("session_live");
+    let session_dir = dir.path().join("abc123xy");
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir(&session_dir)?;
+    let fail_after_registration = || -> anyhow::Result<()> {
+        register_live_link_at(&live_dir, &session_dir)?;
+        let _cleanup = LiveLinkCleanup::new(live_dir.clone(), session_dir.clone());
+        anyhow::ensure!(false, "startup failed after registration");
+        Ok(())
+    };
+
+    assert!(fail_after_registration().is_err());
+    assert!(!live_dir.join("abc123xy").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn live_link_cleanup_before_socket_release_preserves_the_replacement() -> anyhow::Result<()> {
+    let dir = TestDir::new("session_live");
+    let session_dir = dir.path().join("abc123xy");
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir(&session_dir)?;
+    let socket_path = session_dir.join("server.sock");
+    std::fs::write(&socket_path, "old owner")?;
+    register_live_link_at(&live_dir, &session_dir)?;
+    let cleanup = LiveLinkCleanup::new(live_dir.clone(), session_dir.clone());
+
+    drop(cleanup);
+    assert!(!live_dir.join("abc123xy").try_exists()?);
+    assert!(socket_path.try_exists()?);
+    std::fs::remove_file(&socket_path)?;
+
+    std::fs::write(&socket_path, "replacement owner")?;
+    register_live_link_at(&live_dir, &session_dir)?;
+    let _replacement_cleanup = LiveLinkCleanup::new(live_dir.clone(), session_dir.clone());
+    assert_eq!(std::fs::read_link(live_dir.join("abc123xy"))?, session_dir);
+    Ok(())
+}
+
+#[test]
+fn live_link_removal_keeps_non_cli_owners_out_of_the_index() -> anyhow::Result<()> {
+    for owner_kind in [RuntimeOwnerKind::Web, RuntimeOwnerKind::Serve] {
+        let dir = TestDir::new("session_live");
+        let session_dir = dir.path().join("abc123xy");
+        let live_dir = dir.path().join("live");
+        std::fs::create_dir(&session_dir)?;
+        register_live_link_at(&live_dir, &session_dir)?;
+
+        unregister_live_link_at(&live_dir, &session_dir)?;
+        if should_register_live_link(owner_kind) {
+            register_live_link_at(&live_dir, &session_dir)?;
+        }
+
+        assert!(!live_dir.join("abc123xy").try_exists()?);
+        assert!(session_dir.try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_link_registration_errors_leave_existing_directory_intact() -> anyhow::Result<()> {
+    let dir = TestDir::new("session_live");
+    let session_dir = dir.path().join("abc123xy");
+    let live_dir = dir.path().join("live");
+    let link = live_dir.join("abc123xy");
+    std::fs::create_dir_all(&link)?;
+    std::fs::write(link.join("keep"), "preserve")?;
+
+    assert!(register_live_link_at(&live_dir, &session_dir).is_err());
+    assert_eq!(std::fs::read_to_string(link.join("keep"))?, "preserve");
+    Ok(())
+}
+
+#[test]
+fn live_link_rejects_invalid_session_names() {
+    let dir = TestDir::new("session_live");
+    let live_dir = dir.path().join("live");
+    assert!(register_live_link_at(&live_dir, &dir.path().join("subagent-child")).is_err());
+    assert!(unregister_live_link_at(&live_dir, Path::new("/")).is_err());
+    let invalid = OsString::from_vec(vec![b'a', 0xff]);
+    assert!(register_live_link_at(&live_dir, &dir.path().join(invalid)).is_err());
+}
 
 #[test]
 fn generated_shape_session_ids_are_valid() {

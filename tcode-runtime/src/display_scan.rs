@@ -20,6 +20,7 @@ pub const STALE_CLOSE_MARKERS: &[&str] = &[
 
 /// JSON variant-name keys that the tree pane's `process_event` reacts to.
 pub const TREE_MARKERS: &[&str] = &[
+    "\"AssistantMessageEnd\"",
     "\"AssistantToolCallStart\"",
     "\"ToolMessageStart\"",
     "\"ToolMessageEnd\"",

@@ -4,12 +4,14 @@ mod claude_auth;
 mod cli_runtime;
 mod config_wizard;
 mod container;
+mod dash;
 mod display;
 mod edit;
 mod hscroll;
 mod openai_auth;
 mod permission_ui;
 mod session_picker;
+mod subagent_tree;
 mod tool_call_display;
 mod tree;
 mod tree_nav;
@@ -39,7 +41,10 @@ mod config_wizard_tests;
 mod oauth_profile_tests;
 
 #[cfg(test)]
-mod tree_tests;
+mod subagent_tree_tests;
+
+#[cfg(test)]
+mod dash_tests;
 
 #[cfg(test)]
 mod hscroll_tests;
@@ -260,6 +265,8 @@ enum Commands {
     Sessions,
     /// Show tree view of subagents and tool calls
     Tree,
+    /// Show a live dashboard of CLI sessions
+    Dash,
     /// Open a tool-call detail view in a new tmux window
     OpenToolCall {
         /// The tool call ID to display
@@ -1173,6 +1180,29 @@ async fn main() -> Result<()> {
                 Some(pane) => {
                     if let Err(e) = rename_tmux_window(&pane, &window_name) {
                         println!("The name was saved, but the tab rename failed: {e}");
+                    } else {
+                        match probe_runtime_status(&session.socket_path()).await {
+                            Ok(RuntimeProbeStatus::Active(info))
+                                if session::should_register_live_link(info.owner_kind) =>
+                            {
+                                if let Err(error) = dash::update_tmux_target_name(
+                                    session.session_dir(),
+                                    &pane,
+                                    &window_name,
+                                ) {
+                                    tracing::warn!(%error, "Failed to update tmux target after rename");
+                                }
+                            }
+                            Ok(RuntimeProbeStatus::Active(_)) => {}
+                            Ok(_) => {
+                                tracing::warn!(
+                                    "Runtime is no longer active; tmux target was not updated"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Failed to check runtime owner for tmux target update");
+                            }
+                        }
                     }
                 }
                 None => {
@@ -1311,6 +1341,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Commands::Dash) => dash::run_dash(),
         Some(Commands::Tree) => {
             let session_id = match session_id_or_pick(session)? {
                 Some(id) => id,
@@ -1910,7 +1941,7 @@ struct OwnedRuntime {
 
 enum RuntimeMode {
     Owner(OwnedRuntime),
-    Attached,
+    Attached(RuntimeOwnerKind),
 }
 
 fn new_owner_token() -> String {
@@ -2013,7 +2044,7 @@ async fn run_unified_with_session(
                 session_id,
                 "attached to existing runtime"
             );
-            RuntimeMode::Attached
+            RuntimeMode::Attached(info.owner_kind)
         }
         RuntimeProbeStatus::Unresponsive => {
             bail!(
@@ -2075,7 +2106,7 @@ async fn run_unified_with_session(
                     match probe_runtime_status(&socket_path).await? {
                         RuntimeProbeStatus::Active(info) => {
                             validate_active_runtime_mode(&session_id, &info, session_mode)?;
-                            RuntimeMode::Attached
+                            RuntimeMode::Attached(info.owner_kind)
                         }
                         RuntimeProbeStatus::NoSocket
                         | RuntimeProbeStatus::NoListener
@@ -2089,7 +2120,7 @@ async fn run_unified_with_session(
                     match probe_runtime_status(&socket_path).await? {
                         RuntimeProbeStatus::Active(info) => {
                             validate_active_runtime_mode(&session_id, &info, session_mode)?;
-                            RuntimeMode::Attached
+                            RuntimeMode::Attached(info.owner_kind)
                         }
                         RuntimeProbeStatus::NoSocket
                         | RuntimeProbeStatus::NoListener
@@ -2146,6 +2177,16 @@ async fn run_unified_with_session(
         && let Err(e) = rename_tmux_window(&current_pane_id, name)
     {
         tracing::warn!(session_id, error = %e, "failed to rename the tmux window");
+    }
+
+    let owner_kind = match &runtime_mode {
+        RuntimeMode::Owner(_) => RuntimeOwnerKind::Cli,
+        RuntimeMode::Attached(owner_kind) => *owner_kind,
+    };
+    if session::should_register_live_link(owner_kind)
+        && let Err(error) = dash::write_tmux_target(session.session_dir(), &current_pane_id)
+    {
+        tracing::warn!(session_id, %error, "Failed to write tmux target");
     }
 
     // Display runs as child process with saved original stdio FDs. The exe and

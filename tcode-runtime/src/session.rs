@@ -1,13 +1,15 @@
 use std::fs::{self, Permissions};
 use std::io;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use llm_rs::conversation::ConversationSummary;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
+
+use crate::protocol::RuntimeOwnerKind;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -365,6 +367,90 @@ pub fn base_path() -> Result<PathBuf> {
         .context("Could not find home directory")?
         .join(".tcode")
         .join("sessions"))
+}
+
+/// Returns the live CLI session index, creating it with mode 0700 when missing.
+pub fn live_dir() -> Result<PathBuf> {
+    let dir = dirs::home_dir()
+        .context("Could not find home directory")?
+        .join(".tcode/live");
+    create_live_dir(&dir)?;
+    Ok(dir)
+}
+
+fn create_live_dir(dir: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("Failed to create live session index {dir:?}"))
+}
+
+pub fn live_link_path(session_id: &str) -> Result<PathBuf> {
+    validate_session_id(session_id)?;
+    Ok(live_dir()?.join(session_id))
+}
+
+pub fn should_register_live_link(owner_kind: RuntimeOwnerKind) -> bool {
+    owner_kind == RuntimeOwnerKind::Cli
+}
+
+pub fn register_live_link(session_dir: &Path) -> Result<()> {
+    register_live_link_at(&live_dir()?, session_dir)
+}
+
+pub fn register_live_link_at(live_dir: &Path, session_dir: &Path) -> Result<()> {
+    let link = live_link_at(live_dir, session_dir)?;
+    create_live_dir(live_dir)?;
+    unregister_live_link_at(live_dir, session_dir)?;
+    symlink(session_dir, &link)
+        .with_context(|| format!("Failed to create live session link {link:?}"))
+}
+
+pub fn unregister_live_link(session_dir: &Path) -> Result<()> {
+    unregister_live_link_at(&live_dir()?, session_dir)
+}
+
+pub fn unregister_live_link_at(live_dir: &Path, session_dir: &Path) -> Result<()> {
+    let link = live_link_at(live_dir, session_dir)?;
+    match fs::remove_file(&link) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("Failed to remove live session link {link:?}"))
+        }
+    }
+}
+
+fn live_link_at(live_dir: &Path, session_dir: &Path) -> Result<PathBuf> {
+    let session_id = session_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Session directory must end in a UTF-8 session ID")?;
+    validate_session_id(session_id)?;
+    Ok(live_dir.join(session_id))
+}
+
+pub(crate) struct LiveLinkCleanup {
+    live_dir: PathBuf,
+    session_dir: PathBuf,
+}
+
+impl LiveLinkCleanup {
+    pub(crate) fn new(live_dir: PathBuf, session_dir: PathBuf) -> Self {
+        Self {
+            live_dir,
+            session_dir,
+        }
+    }
+}
+
+impl Drop for LiveLinkCleanup {
+    fn drop(&mut self) {
+        if let Err(error) = unregister_live_link_at(&self.live_dir, &self.session_dir) {
+            tracing::warn!(session_dir = ?self.session_dir, %error, "Failed to remove live session link");
+        }
+    }
 }
 
 /// Returns the base path for the content-addressed Lua module cache:

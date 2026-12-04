@@ -35,7 +35,8 @@ use crate::protocol::{
     SessionRuntimeInfo, lease_timeout_duration,
 };
 use crate::session::{
-    SessionMode, is_root_session_name, record_session_cwd_if_missing, set_session_name,
+    LiveLinkCleanup, SessionMode, is_root_session_name, live_dir, record_session_cwd_if_missing,
+    register_live_link, set_session_name, should_register_live_link, unregister_live_link,
     update_session_meta_from_summary,
 };
 use crate::system_prompt::tcode_system_prompt_builder;
@@ -603,6 +604,10 @@ impl Server {
             }
         };
 
+        if let Err(error) = unregister_live_link(&self.session_dir) {
+            tracing::warn!(session_dir = ?self.session_dir, %error, "Failed to remove previous live session link");
+        }
+
         let token_manager = self.token_manager.clone();
         let usage_file = self.usage_file.clone();
         let owner_kind = self.runtime_options.owner_kind;
@@ -1085,6 +1090,21 @@ impl Server {
             });
         }
 
+        let live_link_cleanup = if should_register_live_link(owner_kind) {
+            match live_dir().and_then(|dir| {
+                register_live_link(&self.session_dir)?;
+                Ok(LiveLinkCleanup::new(dir, self.session_dir.clone()))
+            }) {
+                Ok(cleanup) => Some(cleanup),
+                Err(error) => {
+                    tracing::warn!(session_dir = ?self.session_dir, %error, "Failed to register live session link");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Accept loop. Signal startup readiness only after all runtime state is
         // initialized and the socket RPC loop is about to start responding.
         if let Some(tx) = ready_tx.take()
@@ -1129,6 +1149,7 @@ impl Server {
             manager.shutdown_all().await;
         }
 
+        drop(live_link_cleanup);
         match std::fs::remove_file(&socket_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -27,7 +27,7 @@ use crate::server::{
     WebIdleShutdownPolicy, WorkActivityTracker, assistant_activity_key, close_stale_running_items,
     next_tool_display_preview_chunk, tool_activity_key, validate_owner_shutdown_token,
 };
-use crate::session::{SessionMeta, SessionMode, read_session_meta};
+use crate::session::{SessionMeta, SessionMode, read_session_meta, register_live_link_at};
 use crate::test_support::{HomeGuard, TestDir};
 
 /// Create a conversation client whose generator owns `dir`'s id space. A new
@@ -112,6 +112,20 @@ impl LLM for MockLlm {
 }
 
 fn test_server(socket_path: PathBuf, session_dir: PathBuf, owner_token: &str) -> Server {
+    test_server_with_owner(
+        socket_path,
+        session_dir,
+        owner_token,
+        RuntimeOwnerKind::Serve,
+    )
+}
+
+fn test_server_with_owner(
+    socket_path: PathBuf,
+    session_dir: PathBuf,
+    owner_token: &str,
+    owner_kind: RuntimeOwnerKind,
+) -> Server {
     Server::new_with_runtime_options(
         socket_path,
         session_dir.join("display.jsonl"),
@@ -128,13 +142,47 @@ fn test_server(socket_path: PathBuf, session_dir: PathBuf, owner_token: &str) ->
         None,
         None,
         ServerRuntimeOptions {
-            owner_kind: RuntimeOwnerKind::Serve,
+            owner_kind,
             session_mode: SessionMode::Normal,
             owner_shutdown_token: owner_token.to_string(),
             lease_timeout: Duration::from_secs(60),
         },
         false,
     )
+}
+
+#[tokio::test]
+async fn failed_runtime_start_keeps_the_previous_live_link() -> anyhow::Result<()> {
+    let dir = TestDir::new("server_tests");
+    let _home_guard = HomeGuard::set(dir.path());
+    let session_dir = dir.path().join(".tcode/sessions/abc123xy");
+    let live_dir = dir.path().join(".tcode/live");
+    let socket_path = session_dir.join("server.sock");
+    std::fs::create_dir_all(&socket_path)?;
+    register_live_link_at(&live_dir, &session_dir)?;
+    let link = live_dir.join("abc123xy");
+    let previous_modified = std::fs::symlink_metadata(&link)?.modified()?;
+
+    for owner_kind in [
+        RuntimeOwnerKind::Cli,
+        RuntimeOwnerKind::Web,
+        RuntimeOwnerKind::Serve,
+    ] {
+        let server = test_server_with_owner(
+            socket_path.clone(),
+            session_dir.clone(),
+            "owner-token",
+            owner_kind,
+        );
+        assert!(server.run(None).await.is_err());
+        assert_eq!(std::fs::read_link(&link)?, session_dir);
+        assert_eq!(
+            std::fs::symlink_metadata(&link)?.modified()?,
+            previous_modified
+        );
+        assert!(socket_path.is_dir());
+    }
+    Ok(())
 }
 
 async fn runtime_snapshots(
