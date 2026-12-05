@@ -24,8 +24,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::dash::{
-    DashState, DashWorker, SessionSnapshot, SessionState, TmuxTarget, WatchEvent, WorkerConfig,
-    WorkerUpdate, approval_on, derive_state, done_on, next_boundary_in, parse_tmux_environment,
+    APPROVAL_FLASH_BG, DashState, DashWorker, FLASH_PERIOD_MS, FLASH_SELECTED_BG,
+    FLASH_SELECTED_FG, READY_FLASH_BG, SessionSnapshot, SessionState, TmuxTarget, WatchEvent,
+    WorkerConfig, WorkerUpdate, derive_state, flash_on, next_boundary_in, parse_tmux_environment,
     parse_tmux_pane, read_tmux_target, relevant_session_event, remove_live_link, render,
     render_row, run_worker, switch_tmux_with, update_tmux_target_name_with, watch_limit_error,
     watch_warning, write_tmux_target_with,
@@ -1798,7 +1799,7 @@ fn row_screen(
     now: tokio::time::Instant,
 ) -> Result<Buffer> {
     let rows = state.visible_rows();
-    let item = render_row(&rows[row], state, usize::from(width), now);
+    let item = render_row(&rows[row], state, usize::from(width), now, false);
     let mut terminal = Terminal::new(TestBackend::new(width, 1))?;
     terminal.draw(|frame| frame.render_widget(List::new(vec![item]), frame.area()))?;
     Ok(terminal.backend().buffer().clone())
@@ -2163,69 +2164,66 @@ fn ui_switch_on_subagent_only_shows_a_message() {
 #[test]
 fn ui_flash_phases_toggle_at_elapsed_time_boundaries() {
     let start = tokio::time::Instant::now();
-    for (millis, approval, done) in [
-        (0, true, true),
-        (499, true, true),
-        (500, false, true),
-        (999, false, true),
-        (1000, true, false),
-        (1499, true, false),
-        (1500, false, false),
-        (1999, false, false),
-        (2000, true, true),
-        (10123, true, true),
+    let period = FLASH_PERIOD_MS;
+    for (millis, on) in [
+        (0, true),
+        (period - 1, true),
+        (period, false),
+        (2 * period - 1, false),
+        (2 * period, true),
+        (3 * period - 1, true),
+        (3 * period, false),
+        (4 * period - 1, false),
+        (4 * period, true),
+        (20 * period + 123, true),
     ] {
         let now = start + Duration::from_millis(millis);
-        assert_eq!(approval_on(now, start), approval, "{millis}");
-        assert_eq!(done_on(now, start), done, "{millis}");
+        assert_eq!(flash_on(now, start), on, "{millis}");
     }
-    assert!(approval_on(start, start + Duration::from_secs(1)));
-    assert!(done_on(start, start + Duration::from_secs(1)));
+    assert!(flash_on(start, start + Duration::from_secs(1)));
 }
 
 #[test]
 fn ui_next_boundary_is_positive_and_returns_full_period_on_boundary() {
     let start = tokio::time::Instant::now();
-    for period in [500, 1000] {
-        for elapsed in [0, 1, period - 1, period, period + 1, 100_000 * period + 7] {
-            let now = start + Duration::from_millis(elapsed);
-            let wait = next_boundary_in(now, start, period);
-            assert_eq!(wait, Duration::from_millis(period - elapsed % period));
-            assert!(wait > Duration::ZERO && wait <= Duration::from_millis(period));
-        }
+    let period = FLASH_PERIOD_MS;
+    for elapsed in [0, 1, period - 1, period, period + 1, 100_000 * period + 7] {
+        let now = start + Duration::from_millis(elapsed);
+        let wait = next_boundary_in(now, start, period);
+        assert_eq!(wait, Duration::from_millis(period - elapsed % period));
+        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(period));
     }
 }
 
 #[test]
 fn ui_next_boundary_keeps_submillisecond_precision() {
     let start = tokio::time::Instant::now();
-    for period_ms in [500, 1000] {
-        let period_ns = period_ms * 1_000_000;
-        for elapsed_ns in [
-            0,
-            1,
-            period_ns - 1,
-            period_ns,
-            period_ns + 1,
-            100_000 * period_ns + 7,
-        ] {
-            assert_eq!(
-                next_boundary_in(start + Duration::from_nanos(elapsed_ns), start, period_ms),
-                Duration::from_nanos(period_ns - elapsed_ns % period_ns)
-            );
-        }
+    let period_ms = FLASH_PERIOD_MS;
+    let period_ns = period_ms * 1_000_000;
+    for elapsed_ns in [
+        0,
+        1,
+        period_ns - 1,
+        period_ns,
+        period_ns + 1,
+        100_000 * period_ns + 7,
+    ] {
         assert_eq!(
-            next_boundary_in(start, start + Duration::from_secs(1), period_ms),
-            Duration::from_millis(period_ms)
+            next_boundary_in(start + Duration::from_nanos(elapsed_ns), start, period_ms),
+            Duration::from_nanos(period_ns - elapsed_ns % period_ns)
         );
     }
+    assert_eq!(
+        next_boundary_in(start, start + Duration::from_secs(1), period_ms),
+        Duration::from_millis(period_ms)
+    );
 }
 
 #[tokio::test]
 async fn ui_frame_deadline_survives_a_draw_crossing_each_flash_boundary() -> Result<()> {
-    for (session_state, period_ms) in [(SessionState::Approval, 500), (SessionState::Ready, 1000)] {
+    for session_state in [SessionState::Approval, SessionState::Ready] {
         let start = tokio::time::Instant::now() - Duration::from_secs(10);
-        let period = Duration::from_millis(period_ms);
+        let period = Duration::from_millis(FLASH_PERIOD_MS);
         let mut state = DashState::default();
         state.apply_update(
             ui_update(vec![ui_session("00000001", session_state)]),
@@ -2245,11 +2243,13 @@ async fn ui_frame_deadline_survives_a_draw_crossing_each_flash_boundary() -> Res
             .context("A crossed flash deadline did not wake immediately")?;
         let next_frame = screen(&mut state, 90, 8, draw_finished_at)?;
         if session_state == SessionState::Approval {
-            assert_eq!(first_frame[(0, 1)].bg, Color::Rgb(70, 60, 0));
-            assert_eq!(next_frame[(0, 1)].bg, Color::Reset);
+            assert_eq!(first_frame[(0, 1)].bg, APPROVAL_FLASH_BG);
+            assert_eq!(next_frame[(0, 1)].bg, FLASH_SELECTED_BG);
         } else {
+            assert_eq!(first_frame[(0, 1)].bg, READY_FLASH_BG);
+            assert_eq!(next_frame[(0, 1)].bg, FLASH_SELECTED_BG);
             assert_eq!(first_frame[(85, 1)].fg, Color::LightGreen);
-            assert_eq!(next_frame[(85, 1)].fg, Color::DarkGray);
+            assert_eq!(next_frame[(85, 1)].fg, FLASH_SELECTED_FG);
         }
         assert_eq!(state.next_wake_at(draw_finished_at), start + period * 2);
         assert_eq!(state.next_wake_at(start + period), start + period * 2);
@@ -2291,19 +2291,25 @@ fn ui_next_wake_uses_approval_done_status_smallest_deadline_and_idle_cap() {
     let mut state = DashState::default();
     assert_eq!(state.next_wake_in(start), Duration::from_secs(60));
     state.approval_since.insert("a".to_string(), start);
+    // Without a clock start the countdown to the next boundary starts at `now`.
     assert_eq!(
         state.next_wake_in(start + Duration::from_millis(200)),
-        Duration::from_millis(300)
+        Duration::from_millis(FLASH_PERIOD_MS)
+    );
+    state.flash_epoch = Some(start);
+    assert_eq!(
+        state.next_wake_in(start + Duration::from_millis(200)),
+        Duration::from_millis(FLASH_PERIOD_MS - 200)
     );
     assert_eq!(
-        state.next_wake_in(start + Duration::from_millis(500)),
-        Duration::from_millis(500)
+        state.next_wake_in(start + Duration::from_millis(FLASH_PERIOD_MS)),
+        Duration::from_millis(FLASH_PERIOD_MS)
     );
     state.approval_since.clear();
     state.done_since.insert("a".to_string(), start);
     assert_eq!(
         state.next_wake_in(start + Duration::from_millis(200)),
-        Duration::from_millis(800)
+        Duration::from_millis(FLASH_PERIOD_MS - 200)
     );
     state.done_since.clear();
     state.status_message = Some(("Error".to_string(), start + Duration::from_secs(3)));
@@ -2597,30 +2603,125 @@ fn ui_status_mapping_styles_every_agent_state_and_dims_ancestors() -> Result<()>
 #[test]
 fn ui_approval_background_covers_only_session_row_and_keeps_foreground() -> Result<()> {
     let now = tokio::time::Instant::now();
+    let period = Duration::from_millis(FLASH_PERIOD_MS);
     let mut session = tree_session();
     session.state = SessionState::Approval;
     let mut state = DashState::default();
     state.apply_update(ui_update(vec![session]), now);
     let on = row_screen(&state, 0, 90, now)?;
-    let off = row_screen(&state, 0, 90, now + Duration::from_millis(500))?;
+    let off = row_screen(&state, 0, 90, now + period)?;
     let agent = row_screen(&state, 1, 90, now)?;
     for x in 0..90 {
-        assert_eq!(on[(x, 0)].bg, Color::Rgb(70, 60, 0));
+        assert_eq!(on[(x, 0)].bg, APPROVAL_FLASH_BG);
         assert_eq!(on[(x, 0)].fg, off[(x, 0)].fg);
-        assert_ne!(off[(x, 0)].bg, Color::Rgb(70, 60, 0));
-        assert_ne!(agent[(x, 0)].bg, Color::Rgb(70, 60, 0));
+        assert_ne!(off[(x, 0)].bg, APPROVAL_FLASH_BG);
+        assert_ne!(agent[(x, 0)].bg, APPROVAL_FLASH_BG);
     }
-    let selected = screen(&mut state, 90, 10, now)?;
-    assert!(
-        selected[(0, 1)]
-            .modifier
-            .contains(Modifier::BOLD | Modifier::REVERSED)
-    );
+    let selected_on = screen(&mut state, 90, 10, now)?;
+    let selected_off = screen(&mut state, 90, 10, now + period)?;
+    for x in 0..90 {
+        assert_eq!(selected_on[(x, 1)].bg, APPROVAL_FLASH_BG, "{x}");
+        assert!(
+            !selected_on[(x, 1)].modifier.contains(Modifier::REVERSED),
+            "{x}"
+        );
+        assert_eq!(selected_off[(x, 1)].bg, FLASH_SELECTED_BG, "{x}");
+        assert_eq!(selected_off[(x, 1)].fg, FLASH_SELECTED_FG, "{x}");
+        assert!(
+            !selected_off[(x, 1)].modifier.contains(Modifier::REVERSED),
+            "{x}"
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn ui_done_flash_changes_only_state_label_style() -> Result<()> {
+fn ui_ready_flash_paints_whole_row_with_green_background() -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let period = Duration::from_millis(FLASH_PERIOD_MS);
+    let busy = ui_session("00000002", SessionState::Running);
+    let mut state = DashState::default();
+    state.apply_update(
+        ui_update(vec![
+            ui_session("00000001", SessionState::Running),
+            busy.clone(),
+        ]),
+        now,
+    );
+    let mut done = ui_session("00000001", SessionState::Ready);
+    done.subagents = vec![ui_agent("parent", NodeStatus::Succeeded, Vec::new())];
+    state.apply_update(ui_update(vec![done, busy]), now);
+    let on = row_screen(&state, 0, 90, now)?;
+    let dim = row_screen(&state, 0, 90, now + period)?;
+    for x in 0..90 {
+        assert_eq!(on[(x, 0)].bg, READY_FLASH_BG, "{x}");
+        assert_eq!(dim[(x, 0)].bg, Color::Reset, "{x}");
+    }
+    for x in 0..85 {
+        assert_eq!(on[(x, 0)].fg, dim[(x, 0)].fg, "{x}");
+    }
+    for x in 85..90 {
+        assert_eq!(on[(x, 0)].fg, Color::LightGreen, "{x}");
+        assert!(on[(x, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(dim[(x, 0)].fg, Color::DarkGray, "{x}");
+        assert!(!dim[(x, 0)].modifier.contains(Modifier::BOLD));
+    }
+    for row in [1, 2] {
+        let on = row_screen(&state, row, 90, now)?;
+        let dim = row_screen(&state, row, 90, now + period)?;
+        for x in 0..90 {
+            assert_eq!(on[(x, 0)].bg, Color::Reset, "row {row}, column {x}");
+            assert_eq!(dim[(x, 0)].bg, Color::Reset, "row {row}, column {x}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_flash_rows_share_one_clock() -> Result<()> {
+    let t0 = tokio::time::Instant::now();
+    let period = Duration::from_millis(FLASH_PERIOD_MS);
+    let busy = ui_session("00000003", SessionState::Running);
+    let mut state = DashState::default();
+    state.apply_update(
+        ui_update(vec![
+            ui_session("00000001", SessionState::Running),
+            ui_session("00000002", SessionState::Running),
+            busy.clone(),
+        ]),
+        t0,
+    );
+    state.apply_update(
+        ui_update(vec![
+            ui_session("00000001", SessionState::Ready),
+            ui_session("00000002", SessionState::Running),
+            busy.clone(),
+        ]),
+        t0,
+    );
+    state.apply_update(
+        ui_update(vec![
+            ui_session("00000001", SessionState::Ready),
+            ui_session("00000002", SessionState::Ready),
+            busy,
+        ]),
+        t0 + period / 2,
+    );
+    assert_eq!(state.flash_epoch, Some(t0));
+    state.selected = 2;
+    for cycle in 0..3u32 {
+        let on = screen(&mut state, 90, 8, t0 + period * (2 * cycle))?;
+        let dim = screen(&mut state, 90, 8, t0 + period * (2 * cycle + 1))?;
+        for y in [1, 2] {
+            assert_eq!(on[(0, y)].bg, READY_FLASH_BG, "cycle {cycle}, row {y}");
+            assert_eq!(dim[(0, y)].bg, Color::Reset, "cycle {cycle}, row {y}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_ready_flash_clears_when_state_leaves_ready() -> Result<()> {
     let now = tokio::time::Instant::now();
     let mut state = DashState::default();
     state.apply_update(
@@ -2631,19 +2732,49 @@ fn ui_done_flash_changes_only_state_label_style() -> Result<()> {
         ui_update(vec![ui_session("00000001", SessionState::Ready)]),
         now,
     );
-    let on = row_screen(&state, 0, 90, now)?;
-    let off = row_screen(&state, 0, 90, now + Duration::from_secs(1))?;
-    for x in 0..85 {
-        assert_eq!(on[(x, 0)], off[(x, 0)]);
+    let flashing = row_screen(&state, 0, 90, now)?;
+    assert_eq!(flashing[(0, 0)].bg, READY_FLASH_BG);
+    state.apply_update(
+        ui_update(vec![ui_session("00000001", SessionState::Running)]),
+        now + Duration::from_millis(FLASH_PERIOD_MS / 2),
+    );
+    // The shared clock is still in the bright phase at `now`.
+    let running = row_screen(&state, 0, 90, now)?;
+    for x in 0..90 {
+        assert_eq!(running[(x, 0)].bg, Color::Reset, "{x}");
     }
-    for x in 85..90 {
-        assert_eq!(on[(x, 0)].fg, Color::LightGreen);
-        assert!(on[(x, 0)].modifier.contains(Modifier::BOLD));
-        assert_eq!(off[(x, 0)].fg, Color::DarkGray);
-        assert!(!off[(x, 0)].modifier.contains(Modifier::BOLD));
-        assert_eq!(on[(x, 0)].bg, Color::Reset);
-        assert_eq!(off[(x, 0)].bg, Color::Reset);
+    Ok(())
+}
+
+#[test]
+fn ui_selected_flashing_row_keeps_the_flash_visible() -> Result<()> {
+    let now = tokio::time::Instant::now();
+    let period = Duration::from_millis(FLASH_PERIOD_MS);
+    let mut state = DashState::default();
+    state.apply_update(
+        ui_update(vec![ui_session("00000001", SessionState::Running)]),
+        now,
+    );
+    let running = screen(&mut state, 90, 8, now)?;
+    for x in 0..90 {
+        assert!(running[(x, 1)].modifier.contains(Modifier::REVERSED), "{x}");
     }
+    state.apply_update(
+        ui_update(vec![ui_session("00000001", SessionState::Ready)]),
+        now,
+    );
+    let on = screen(&mut state, 90, 8, now)?;
+    let dim = screen(&mut state, 90, 8, now + period)?;
+    assert_eq!(state.selected, 0);
+    for x in 0..90 {
+        assert_eq!(on[(x, 1)].bg, READY_FLASH_BG, "{x}");
+        assert_eq!(dim[(x, 1)].bg, FLASH_SELECTED_BG, "{x}");
+        assert_eq!(dim[(x, 1)].fg, FLASH_SELECTED_FG, "{x}");
+        assert!(dim[(x, 1)].modifier.contains(Modifier::BOLD), "{x}");
+        assert!(!on[(x, 1)].modifier.contains(Modifier::REVERSED), "{x}");
+        assert!(!dim[(x, 1)].modifier.contains(Modifier::REVERSED), "{x}");
+    }
+    assert_eq!(on[(85, 1)].fg, Color::LightGreen);
     Ok(())
 }
 

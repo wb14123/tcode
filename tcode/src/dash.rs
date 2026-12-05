@@ -1163,8 +1163,15 @@ pub(crate) struct DashState {
     pub collapsed: HashSet<RowKey>,
     pub selected: usize,
     pub offset: usize,
+    /// Session ids that are in `Approval`, with the time of the transition.
+    /// The flash phase comes from `flash_epoch`.
     pub approval_since: HashMap<String, Instant>,
+    /// Session ids that changed from a busy state to `Ready`, with the time of
+    /// the transition. The flash phase comes from `flash_epoch`.
     pub done_since: HashMap<String, Instant>,
+    /// Start of the shared flash clock. All flashing rows read their phase from
+    /// it, so they flash together. `apply_update` sets it once.
+    pub flash_epoch: Option<Instant>,
     pub status_message: Option<(String, Instant)>,
 }
 
@@ -1254,6 +1261,7 @@ impl DashState {
         self.collapsed.retain(|key| keys.contains(key));
         self.snapshots = update.snapshots;
         self.watch_warning = update.watch_warning;
+        self.flash_epoch.get_or_insert(now);
         self.restore_selection(&selection);
     }
 
@@ -1324,11 +1332,9 @@ impl DashState {
 
     pub fn next_wake_in(&self, now: Instant) -> Duration {
         let mut wake = Duration::from_secs(60);
-        for since in self.approval_since.values() {
-            wake = wake.min(next_boundary_in(now, *since, 500));
-        }
-        for since in self.done_since.values() {
-            wake = wake.min(next_boundary_in(now, *since, 1000));
+        if !self.approval_since.is_empty() || !self.done_since.is_empty() {
+            let epoch = self.flash_epoch.unwrap_or(now);
+            wake = wake.min(next_boundary_in(now, epoch, FLASH_PERIOD_MS));
         }
         if let Some((_, expires)) = &self.status_message {
             wake = wake.min(expires.saturating_duration_since(now));
@@ -1337,12 +1343,24 @@ impl DashState {
     }
 }
 
-pub(crate) fn approval_on(now: Instant, since: Instant) -> bool {
-    (now.saturating_duration_since(since).as_millis() / 500).is_multiple_of(2)
-}
+pub(crate) const FLASH_PERIOD_MS: u64 = 500;
 
-pub(crate) fn done_on(now: Instant, since: Instant) -> bool {
-    (now.saturating_duration_since(since).as_millis() / 1000).is_multiple_of(2)
+/// Background of a session row in the bright phase of the ready flash.
+pub(crate) const READY_FLASH_BG: Color = Color::Rgb(0, 130, 0);
+
+/// Background of a session row in the bright phase of the approval flash.
+pub(crate) const APPROVAL_FLASH_BG: Color = Color::Rgb(130, 110, 0);
+
+/// Background of a selected row in the dim phase of a flash.
+pub(crate) const FLASH_SELECTED_BG: Color = Color::White;
+
+/// Text color on `FLASH_SELECTED_BG`.
+pub(crate) const FLASH_SELECTED_FG: Color = Color::Black;
+
+/// Return `true` in the bright half of the shared flash cycle.
+pub(crate) fn flash_on(now: Instant, epoch: Instant) -> bool {
+    (now.saturating_duration_since(epoch).as_millis() / u128::from(FLASH_PERIOD_MS))
+        .is_multiple_of(2)
 }
 
 pub(crate) fn next_boundary_in(now: Instant, since: Instant, period_ms: u64) -> Duration {
@@ -1437,9 +1455,13 @@ pub(crate) fn render_row(
     state: &DashState,
     width: usize,
     now: Instant,
+    selected: bool,
 ) -> ListItem<'static> {
     let field_width = width.min(12);
     let left_width = width - field_width;
+    let ready_flash = row.agent.is_none() && state.done_since.contains_key(&row.session.session_id);
+    let approval_flash =
+        row.agent.is_none() && state.approval_since.contains_key(&row.session.session_id);
     let (left, description, description_style, label, mut status_style) =
         if let Some(agent) = row.agent {
             let style = Style::default().fg(if agent.status.is_running() {
@@ -1537,10 +1559,9 @@ pub(crate) fn render_row(
     line.spans.push(Span::raw(
         " ".repeat(field_width.saturating_sub(display_width(&label_line))),
     ));
-    if row.agent.is_none()
-        && let Some(since) = state.done_since.get(&row.session.session_id)
-    {
-        status_style = if done_on(now, *since) {
+    let on = state.flash_epoch.is_some_and(|epoch| flash_on(now, epoch));
+    if ready_flash {
+        status_style = if on {
             Style::default()
                 .fg(Color::LightGreen)
                 .add_modifier(Modifier::BOLD)
@@ -1548,18 +1569,39 @@ pub(crate) fn render_row(
             Style::default().fg(Color::DarkGray)
         };
     }
+    let flashing = ready_flash || approval_flash;
+    let selected_flash = selected && flashing;
+    let mut row_style = Style::default();
+    if on && ready_flash {
+        row_style = row_style.bg(READY_FLASH_BG);
+    } else if on && approval_flash {
+        row_style = row_style.bg(APPROVAL_FLASH_BG);
+    } else if selected_flash {
+        row_style = row_style.bg(FLASH_SELECTED_BG);
+    }
+    if selected {
+        // A reversed cell swaps its colors, so a reversed row hides the flash
+        // background. A flashing row keeps the cursor with a fill color instead.
+        row_style = row_style.add_modifier(if flashing {
+            Modifier::BOLD
+        } else {
+            Modifier::BOLD | Modifier::REVERSED
+        });
+    }
     for mut span in label_line.spans {
         span.style = status_style;
         line.spans.push(span);
     }
-    let mut item = ListItem::new(line);
-    if row.agent.is_none()
-        && let Some(since) = state.approval_since.get(&row.session.session_id)
-        && approval_on(now, *since)
-    {
-        item = item.style(Style::default().bg(Color::Rgb(70, 60, 0)));
+    if selected_flash && !on {
+        // The white fill needs dark text.
+        for span in &mut line.spans {
+            span.style = span.style.fg(FLASH_SELECTED_FG);
+        }
     }
-    item
+    let item = ListItem::new(line);
+    // The item style paints the whole row. A span that sets no background keeps
+    // this color.
+    item.style(row_style)
 }
 
 fn running_count(agents: &[SubagentSnapshot]) -> usize {
@@ -1627,18 +1669,21 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &mut DashState, now: Instant)
         let rows = state.visible_rows();
         let items: Vec<_> = rows
             .iter()
-            .map(|row| render_row(row, state, usize::from(areas[1].width), now))
+            .enumerate()
+            .map(|(index, row)| {
+                render_row(
+                    row,
+                    state,
+                    usize::from(areas[1].width),
+                    now,
+                    index == state.selected,
+                )
+            })
             .collect();
         let mut selection = ListState::default()
             .with_offset(state.offset)
             .with_selected(Some(state.selected));
-        frame.render_stateful_widget(
-            List::new(items).highlight_style(
-                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED),
-            ),
-            areas[1],
-            &mut selection,
-        );
+        frame.render_stateful_widget(List::new(items), areas[1], &mut selection);
         state.offset = selection.offset();
     }
     if let Some(warning) = &state.watch_warning {
