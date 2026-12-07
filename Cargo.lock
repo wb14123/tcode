@@ -217,7 +217,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "browser-server"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2852,7 +2852,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llm-rs"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "llm-rs-macros"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "convert_case 0.12.0",
  "proc-macro-crate",
@@ -2961,7 +2961,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lsp-client"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "lsp-types",
@@ -4845,7 +4845,7 @@ dependencies = [
 
 [[package]]
 name = "tcode"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "auth",
@@ -4885,7 +4885,7 @@ dependencies = [
 
 [[package]]
 name = "tcode-encoding"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "uuid",
@@ -4893,7 +4893,7 @@ dependencies = [
 
 [[package]]
 name = "tcode-runtime"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "auth",
@@ -4926,7 +4926,7 @@ dependencies = [
 
 [[package]]
 name = "tcode-web"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5292,7 +5292,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tools"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
