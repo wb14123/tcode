@@ -69,7 +69,8 @@ window to log in to your accounts:
 ### Profile location
 
 tcode automatically selects the profile directory based on your Chrome
-installation:
+installation. Interactive and headless modes create this directory if it is
+missing and reuse the same profile:
 
 | Chrome package        | Profile path                                  |
 |-----------------------|-----------------------------------------------|
@@ -91,12 +92,63 @@ finished, close the browser window and press Ctrl+C in the terminal.
 
 ### Container profile copies
 
-For `tcode remote` in a container, stop the host browser and any other process
-using its profile, then copy the complete profile directory to a separate,
+For `tcode remote` in a container, you can create a profile with
+[VNC mode](#vnc-mode). To reuse a host profile, stop the host browser and any
+other process using it, then copy the complete profile directory to a separate,
 writable location. Mount only this dedicated copy in the container; never
 share the original or a live profile between browsers. See the
 [container deployment guide](08-remote.md#docker-web-only-deployment)
 for build, copy, and run commands.
+
+## VNC mode
+
+On Linux, VNC mode opens Chromium on a virtual display. Use the noVNC page
+in your web browser to set up logins, including inside a container. Install
+Chrome or Chromium as described above. On Debian or Ubuntu, also install:
+
+```sh
+sudo apt install xvfb openbox x11vnc websockify novnc xfonts-base
+```
+
+Start the session:
+
+```sh
+tcode browser --vnc
+```
+
+Open the printed URL:
+
+```text
+http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale&path=websockify
+```
+
+The default listener is `127.0.0.1:6080`. Use `--vnc-port` to select another
+port, `--vnc-bind-host` to select an IPv4 bind address, and `--vnc-size` to
+set the screen and window size (default `1440x900`). See the
+[command reference](03-commands.md#tcode-browser) for limits and defaults.
+
+The noVNC page has no authentication. Anyone who can reach it can control
+the browser and its logged-in accounts. Keep access on loopback or use a
+user-managed tunnel. A non-loopback `--vnc-bind-host` prints a warning.
+The internal VNC server listens only on loopback, and the virtual X display
+does not listen on TCP.
+
+VNC mode creates a missing profile directory and reuses the
+[same persistent profile](#profile-location) as normal `tcode browser`,
+`web_search`, `web_fetch`, and the web UI. It stops the default local
+browser-server before it opens Chromium. Stop any other browser-server or
+browser that uses this profile. Avoid web tool calls while VNC mode is
+active; they cannot use the locked profile.
+
+When setup is complete, press Ctrl+C in the terminal that runs
+`tcode browser --vnc`. Chromium closes and saves the profile before the VNC
+session stops. Wait for the saved-session message and command exit. The next
+web tool call can restart the local browser-server and use the saved logins.
+If shutdown reports an error, profile changes may not be saved.
+
+For container build, port, and start commands, see the
+[container deployment guide](08-remote.md#docker-web-only-deployment).
+VNC mode starts only when you run `tcode browser --vnc`.
 
 ## Browser Server Configuration
 

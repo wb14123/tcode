@@ -67,10 +67,16 @@ RUN apt-get update \
         chromium-sandbox \
         fonts-liberation \
         fonts-noto-color-emoji \
+        novnc \
+        openbox \
+        websockify \
+        x11vnc \
+        xfonts-base \
+        xvfb \
     && rm -rf /var/lib/apt/lists/*
 
-# Docker bind mounts can match the host IDs at build time. Rootless Podman
-# can keep these defaults and use :U on an exclusive copy of the state directory.
+# Docker bind mounts can match the host IDs at build time.
+# Rootless Podman maps the host user to these IDs with --userns=keep-id:uid=1000,gid=1000.
 ARG TCODE_UID=1000
 ARG TCODE_GID=1000
 RUN test "${TCODE_UID}" -gt 0 \
@@ -93,8 +99,8 @@ ENV HOME=/home/tcode \
 WORKDIR /home/tcode
 USER tcode
 
-# Mount writable state and a separate, writable COPY of any browser profile
-# at /home/tcode/.tcode and /home/tcode/.tcode/chrome, respectively.
+# Mount dedicated writable directories at /home/tcode/.tcode,
+# /home/tcode/.tcode/chrome, and /home/tcode/.tcode/sessions.
 EXPOSE 8080
 STOPSIGNAL SIGINT
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

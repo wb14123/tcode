@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod vnc;
 pub mod web_fetch;
 pub mod web_search;
 
@@ -78,6 +79,9 @@ pub struct HealthResponse {
 
 #[cfg(test)]
 mod browser_tests;
+
+#[cfg(test)]
+mod vnc_tests;
 
 #[cfg(test)]
 mod web_fetch_tests;

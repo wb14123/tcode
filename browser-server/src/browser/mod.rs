@@ -1,12 +1,12 @@
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use tracing::warn;
 
@@ -51,6 +51,27 @@ pub fn chrome_data_dir() -> PathBuf {
     }
 
     home.join(".tcode").join("chrome")
+}
+
+pub(crate) fn prepare_profile(path: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("Failed to create Chrome profile directory {path:?}"))?;
+    check_profile_lock_at(path)?;
+    Ok(path.to_path_buf())
+}
+
+pub(crate) fn check_profile_lock_at(path: &Path) -> Result<()> {
+    let lock_file = path.join("SingletonLock");
+    match std::fs::symlink_metadata(&lock_file) {
+        Ok(_) => anyhow::bail!(
+            "Chrome profile is already locked by another process ({lock_file:?}). \
+             Stop the other browser-server instance or remove the lock file, then retry."
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("Failed to check Chrome profile lock {lock_file:?}"))
+        }
+    }
 }
 
 /// Extract the snap package name from a binary path like
@@ -113,17 +134,7 @@ fn create_browser() -> Result<Browser> {
     // doesn't work with proxychains4's LD_PRELOAD interception.
     unsafe { std::env::remove_var("LD_PRELOAD") };
 
-    let data_dir = chrome_data_dir();
-    std::fs::create_dir_all(&data_dir)?;
-
-    let lock_file = data_dir.join("SingletonLock");
-    if lock_file.exists() {
-        anyhow::bail!(
-            "Chrome profile is already locked by another process ({}). \
-             Stop the other browser-server instance or remove the lock file, then retry.",
-            lock_file.display()
-        );
-    }
+    let data_dir = prepare_profile(&chrome_data_dir())?;
 
     let launch_options = LaunchOptions {
         user_data_dir: Some(data_dir),
@@ -170,17 +181,7 @@ pub fn shutdown_browser() {
 /// Launch a visible (non-headless) Chrome with the persistent profile for the user
 /// to log in to accounts. Blocks until the user presses Ctrl+C.
 pub async fn launch_interactive() -> Result<()> {
-    let data_dir = chrome_data_dir();
-    std::fs::create_dir_all(&data_dir)?;
-
-    let lock_file = data_dir.join("SingletonLock");
-    if lock_file.exists() {
-        anyhow::bail!(
-            "Chrome profile is already locked ({}). \
-             Stop the running browser-server first, then retry.",
-            lock_file.display()
-        );
-    }
+    let data_dir = prepare_profile(&chrome_data_dir())?;
 
     println!(
         "Launching Chrome with persistent profile at: {}",

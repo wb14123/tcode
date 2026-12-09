@@ -3,6 +3,53 @@ use std::sync::{Arc, Barrier};
 use anyhow::Result;
 
 use crate::browser;
+use crate::vnc_tests::TestDir;
+
+#[test]
+fn prepare_profile_creates_nested_directory() -> Result<()> {
+    let dir = TestDir::new()?;
+    let profile = dir.path().join("nested/profile");
+    assert_eq!(browser::prepare_profile(&profile)?, profile);
+    assert!(profile.is_dir());
+    Ok(())
+}
+
+#[test]
+fn prepare_profile_rejects_a_file() -> Result<()> {
+    let dir = TestDir::new()?;
+    let profile = dir.path().join("profile");
+    std::fs::write(&profile, b"file")?;
+    let error = browser::prepare_profile(&profile).expect_err("a file cannot be a profile");
+    assert!(format!("{error:#}").contains("Failed to create Chrome profile directory"));
+    Ok(())
+}
+
+#[test]
+fn check_profile_lock_at_accepts_an_unlocked_profile() -> Result<()> {
+    let dir = TestDir::new()?;
+    browser::check_profile_lock_at(dir.path())?;
+    Ok(())
+}
+
+#[test]
+fn check_profile_lock_at_rejects_an_existing_lock() -> Result<()> {
+    let dir = TestDir::new()?;
+    std::fs::write(dir.path().join("SingletonLock"), b"locked")?;
+    let error = browser::check_profile_lock_at(dir.path()).expect_err("the profile is locked");
+    assert!(format!("{error:#}").contains("Chrome profile is already locked"));
+    assert!(browser::prepare_profile(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn check_profile_lock_at_rejects_a_dangling_symlink() -> Result<()> {
+    let dir = TestDir::new()?;
+    std::os::unix::fs::symlink("host-12345", dir.path().join("SingletonLock"))?;
+    let error = browser::check_profile_lock_at(dir.path()).expect_err("the profile is locked");
+    assert!(format!("{error:#}").contains("Chrome profile is already locked"));
+    assert!(browser::prepare_profile(dir.path()).is_err());
+    Ok(())
+}
 
 /// Open multiple tabs in parallel and verify they all succeed.
 /// Each thread navigates to a data URI with unique content, then reads it back

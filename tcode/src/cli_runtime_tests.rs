@@ -9,6 +9,215 @@ use tcode_runtime::session::{SessionMode, read_session_mode};
 use super::test_support::{HomeGuard, TestDir};
 
 #[test]
+fn browser_without_vnc_parses() -> anyhow::Result<()> {
+    let cli = crate::Cli::try_parse_from(["tcode", "browser"])?;
+    let Some(crate::Commands::Browser { vnc, .. }) = cli.command else {
+        anyhow::bail!("expected browser command");
+    };
+    assert!(!vnc);
+    Ok(())
+}
+
+#[test]
+fn browser_vnc_uses_default_options() -> anyhow::Result<()> {
+    let cli = crate::Cli::try_parse_from(["tcode", "browser", "--vnc"])?;
+    let Some(crate::Commands::Browser {
+        vnc,
+        vnc_port,
+        vnc_bind_host,
+        vnc_size,
+    }) = cli.command
+    else {
+        anyhow::bail!("expected browser command");
+    };
+    assert!(vnc);
+    assert_eq!(vnc_port, 6080);
+    assert_eq!(vnc_bind_host, Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        vnc_size,
+        crate::VncSize {
+            width: 1440,
+            height: 900,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn browser_vnc_accepts_all_options() -> anyhow::Result<()> {
+    let cli = crate::Cli::try_parse_from([
+        "tcode",
+        "browser",
+        "--vnc",
+        "--vnc-port",
+        "6090",
+        "--vnc-bind-host",
+        "0.0.0.0",
+        "--vnc-size",
+        "1920x1080",
+    ])?;
+    let Some(crate::Commands::Browser {
+        vnc,
+        vnc_port,
+        vnc_bind_host,
+        vnc_size,
+    }) = cli.command
+    else {
+        anyhow::bail!("expected browser command");
+    };
+    assert!(vnc);
+    assert_eq!(vnc_port, 6090);
+    assert_eq!(vnc_bind_host, Ipv4Addr::UNSPECIFIED);
+    assert_eq!(
+        vnc_size,
+        crate::VncSize {
+            width: 1920,
+            height: 1080,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn browser_vnc_options_require_vnc() {
+    for (flag, value) in [
+        ("--vnc-port", "6080"),
+        ("--vnc-port", "6090"),
+        ("--vnc-bind-host", "127.0.0.1"),
+        ("--vnc-bind-host", "0.0.0.0"),
+        ("--vnc-size", "1440x900"),
+        ("--vnc-size", "1920x1080"),
+    ] {
+        let result = crate::Cli::try_parse_from(["tcode", "browser", flag, value]);
+        let Err(error) = result else {
+            panic!("{flag} {value} must require --vnc");
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(error.to_string().contains("--vnc"));
+    }
+}
+
+#[test]
+fn browser_vnc_rejects_invalid_ports() {
+    for port in ["0", "65536", "invalid"] {
+        assert!(
+            crate::Cli::try_parse_from(["tcode", "browser", "--vnc", "--vnc-port", port]).is_err(),
+            "port {port} must fail"
+        );
+    }
+}
+
+#[test]
+fn browser_vnc_accepts_port_limits() -> anyhow::Result<()> {
+    for port in [1, u16::MAX] {
+        let cli = crate::Cli::try_parse_from([
+            "tcode",
+            "browser",
+            "--vnc",
+            "--vnc-port",
+            &port.to_string(),
+        ])?;
+        let Some(crate::Commands::Browser { vnc_port, .. }) = cli.command else {
+            anyhow::bail!("expected browser command");
+        };
+        assert_eq!(vnc_port, port);
+    }
+    Ok(())
+}
+
+#[test]
+fn browser_vnc_rejects_invalid_sizes() {
+    for size in [
+        "1440",
+        "1440X900",
+        "0x900",
+        "1440x0",
+        "8193x900",
+        "1440x8193",
+    ] {
+        assert!(
+            crate::Cli::try_parse_from(["tcode", "browser", "--vnc", "--vnc-size", size]).is_err(),
+            "size {size} must fail"
+        );
+    }
+}
+
+#[test]
+fn browser_vnc_bind_host_requires_ipv4() {
+    for host in ["::1", "localhost", "invalid"] {
+        assert!(
+            crate::Cli::try_parse_from(["tcode", "browser", "--vnc", "--vnc-bind-host", host])
+                .is_err(),
+            "host {host} must fail"
+        );
+    }
+}
+
+#[test]
+fn vnc_size_accepts_valid_dimensions() -> anyhow::Result<()> {
+    for (value, width, height) in [
+        ("1440x900", 1440, 900),
+        ("1x1", 1, 1),
+        ("8192x8192", 8192, 8192),
+        ("1x8192", 1, 8192),
+        ("8192x1", 8192, 1),
+    ] {
+        let size = value
+            .parse::<crate::VncSize>()
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(size, crate::VncSize { width, height });
+    }
+    Ok(())
+}
+
+#[test]
+fn vnc_size_rejects_zero_and_above_limit_dimensions() {
+    for value in [
+        "0x900",
+        "1440x0",
+        "0x0",
+        "8193x900",
+        "1440x8193",
+        "4294967295x900",
+        "1440x4294967295",
+        "4294967296x900",
+        "1440x4294967296",
+    ] {
+        assert!(
+            value.parse::<crate::VncSize>().is_err(),
+            "size {value} must fail"
+        );
+    }
+}
+
+#[test]
+fn vnc_size_rejects_malformed_values() {
+    for value in [
+        "",
+        "1440",
+        "1440X900",
+        "1440x",
+        "x900",
+        "1440xx900",
+        "1440x900x24",
+        "-1x900",
+        "1440x-1",
+        " 1440x900",
+        "1440x900 ",
+        "widthxheight",
+        "1.5x900",
+    ] {
+        assert!(
+            value.parse::<crate::VncSize>().is_err(),
+            "size {value} must fail"
+        );
+    }
+}
+
+#[test]
 fn remote_without_password_parses() {
     let cli = crate::Cli::try_parse_from(["tcode", "remote", "--port", "1234"])
         .expect("remote --port should parse");

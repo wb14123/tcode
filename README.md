@@ -102,6 +102,27 @@ cargo build --features tcode/bundled-frontend
 cargo build --release --features tcode/bundled-frontend
 ```
 
+Build the web-only container image from the repository root:
+
+```sh
+podman build -f Dockerfile-WebUI --build-arg GIT_HASH="$(git rev-parse --short HEAD)" -t localhost/tcode-remote:latest .
+```
+
+Complete the [required configuration and web-user setup](docs/08-remote.md#3-configure-tcode-and-create-a-web-user) before running the server. Run from any directory: the bind sources below are current-directory examples. Replace them with your own existing absolute directory paths, and keep those directories exclusive to this deployment.
+
+```sh
+podman run --rm --init --name tcode-remote \
+  --userns=keep-id:uid=1000,gid=1000 \
+  -p 127.0.0.1:8080:8080 \
+  -p 127.0.0.1:6080:6080 \
+  -v "$(pwd)/tcode-config:/home/tcode/.tcode:rw" \
+  -v "$(pwd)/browser-profile:/home/tcode/.tcode/chrome:rw" \
+  -v "$(pwd)/web-sessions:/home/tcode/.tcode/sessions:rw" \
+  localhost/tcode-remote:latest
+```
+
+Open `http://127.0.0.1:8080/`. See the [deployment guide](docs/08-remote.md#docker-web-only-deployment) for browser login through VNC, SELinux labels, and the Docker alternative.
+
 ### Development container
 
 Install local rootless Podman before using the development container.

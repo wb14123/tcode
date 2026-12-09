@@ -265,80 +265,201 @@ npm run build
 
 ## Docker web-only deployment
 
-These commands use rootless Podman on Linux without a `--userns` override.
-If `~/tcode-web-vol` already contains a browser profile, valid configuration,
-and web users with persistent paths, skip setup and go to step 4.
+These commands use rootless Podman on Linux. Only the build command needs
+the repository root. Setup and runtime can use any working directory. The
+`$(pwd)/...` bind sources below are examples relative to your current
+directory. Replace them with your own existing absolute host directory
+paths, and use the same sources for setup and runtime. Keep the container
+target paths unchanged.
+
+The `--userns=keep-id:uid=1000,gid=1000` option maps your host user and group
+to the image's default `tcode` UID/GID of `1000:1000`. Keep the default
+`TCODE_UID` and `TCODE_GID` build arguments for these Podman commands. The
+bind mounts keep their host ownership.
+
+Configuration and at least one web user are required before the server can
+start. If your dedicated directories already contain valid configuration
+and users with the paths in step 3, go to step 4.
 
 ### 1. Build the image
 
-Run this command from the repository root:
+Run the build command from the repository root:
 
 ```sh
-./build-docker-web-ui.sh podman
+podman build -f Dockerfile-WebUI --build-arg GIT_HASH="$(git rev-parse --short HEAD)" -t localhost/tcode-remote:latest .
 ```
 
-### 2. Copy the browser profile
+The image includes the VNC packages. VNC does not start automatically.
 
-Follow [Browser Setup](06-browser.md) to prepare and locate your host browser
-profile, then stop every browser or tcode process using it. Copy the complete
-profile directory, not just `Default`, into a new, dedicated state directory.
-Replace the source below if your profile is elsewhere, and continue only if
-both commands succeed:
+### 2. Select dedicated state directories
+
+Select existing dedicated host directories for configuration, the browser
+profile, and sessions. These source paths are examples:
+
+- `./tcode-config` -> `/home/tcode/.tcode`: configuration, web users, and auth files.
+- `./browser-profile` -> `/home/tcode/.tcode/chrome`: persistent browser profile.
+- `./web-sessions` -> `/home/tcode/.tcode/sessions`: sessions and session trash.
+
+If you need new directories, this optional example creates them under your
+current directory, together with Alice's session and trash subdirectories:
 
 ```sh
-mkdir -m 700 ~/tcode-web-vol && cp -a ~/.tcode/chrome ~/tcode-web-vol/chrome
+mkdir -p -m 700 ./tcode-config ./browser-profile ./web-sessions
+mkdir -p -m 700 ./web-sessions/alice ./web-sessions/.trash/alice
 ```
 
-Podman's `:U` recursively changes ownership of this host directory and may
-prevent your host user from accessing it. Never mount your original profile,
-live `~/.tcode`, or files linked to them. The copied profile must be exclusive
-to one container or browser at a time, including during setup.
+The parent config mount comes first. The two child mounts intentionally
+replace its `chrome` and `sessions` directories. All three host directories
+must be writable by your host user and exclusive to this deployment,
+including during setup. Never mount your live host `~/.tcode` or original
+browser profiles. Start with an empty, dedicated browser profile and use
+VNC in step 5 to log in. Keep other containers and browser processes away
+from these directories while this deployment uses them.
+
+On SELinux hosts, use `:rw,Z` in place of `:rw` on each of these three bind
+mounts if private container labels are required. Apply labels only to these
+dedicated directories. Use the same mount options for setup and runtime.
 
 ### 3. Configure tcode and create a web user
 
-Both configuration and a web user are required. Run these commands one at a
-time before starting the server:
+Run these commands one at a time before starting the server. Use your
+selected absolute host paths in all three bind mounts. Skip the `config`
+command if `config.toml` in your selected config directory is already
+configured.
 
 ```sh
-podman run --rm -it --init -v ~/tcode-web-vol:/home/tcode/.tcode:rw,U localhost/tcode-remote:latest config
-podman run --rm -it --init -v ~/tcode-web-vol:/home/tcode/.tcode:rw,U localhost/tcode-remote:latest add-web-user alice
+podman run --rm -it --init \
+  --userns=keep-id:uid=1000,gid=1000 \
+  -v "$(pwd)/tcode-config:/home/tcode/.tcode:rw" \
+  -v "$(pwd)/browser-profile:/home/tcode/.tcode/chrome:rw" \
+  -v "$(pwd)/web-sessions:/home/tcode/.tcode/sessions:rw" \
+  localhost/tcode-remote:latest config
+
+podman run --rm -it --init \
+  --userns=keep-id:uid=1000,gid=1000 \
+  -v "$(pwd)/tcode-config:/home/tcode/.tcode:rw" \
+  -v "$(pwd)/browser-profile:/home/tcode/.tcode/chrome:rw" \
+  -v "$(pwd)/web-sessions:/home/tcode/.tcode/sessions:rw" \
+  localhost/tcode-remote:latest add-web-user alice
 ```
 
-When prompted, enter `/home/tcode/.tcode/sessions/alice` for the session
-directory and `/home/tcode/.tcode/trash/alice` for the trash directory so both
-persist in the host volume. See [Configuration](02-configuration.md#providers)
-and the [CLI reference](03-commands.md) for provider and authentication details.
+The config wizard writes `/home/tcode/.tcode/config.toml`, which is
+`config.toml` in your selected host config directory
+(`./tcode-config/config.toml` in the example). Complete provider configuration
+and authentication in this mounted config directory. See
+[Configuration](02-configuration.md#providers) and the
+[CLI reference](03-commands.md) for provider and authentication details.
+
+For `add-web-user`, choose a password and explicitly enter these
+container-visible paths at the directory prompts:
+
+- `session_dir`: `/home/tcode/.tcode/sessions/alice`
+- `trash_dir`: `/home/tcode/.tcode/sessions/.trash/alice`
+
+The default session directory is `/home/tcode/tcode-sessions/alice`, which
+is outside the bind mounts. The paths above keep both sessions and trash
+in your selected host sessions directory (`./web-sessions` in the example).
+Ensure it contains the `alice` and `.trash/alice` subdirectories. They must
+exist and be accessible and writable by the container user when the server
+starts. The optional commands in step 2 create these subdirectories for
+the example sources.
+
+The user and paths are stored in `/home/tcode/.tcode/web-users.toml`, which
+is `web-users.toml` in your selected host config directory. Use separate
+session and trash subdirectories for each additional user.
 
 ### 4. Run the server
 
 ```sh
-podman run --rm --init --name tcode-remote -p 127.0.0.1:8080:8080 -v ~/tcode-web-vol:/home/tcode/.tcode:rw,U localhost/tcode-remote:latest
+podman run --rm --init --name tcode-remote \
+  --userns=keep-id:uid=1000,gid=1000 \
+  -p 127.0.0.1:8080:8080 \
+  -p 127.0.0.1:6080:6080 \
+  -v "$(pwd)/tcode-config:/home/tcode/.tcode:rw" \
+  -v "$(pwd)/browser-profile:/home/tcode/.tcode/chrome:rw" \
+  -v "$(pwd)/web-sessions:/home/tcode/.tcode/sessions:rw" \
+  localhost/tcode-remote:latest
 ```
 
-Open `http://127.0.0.1:8080/` and log in. The port is published only on host
-loopback. If local HTTP login requires insecure cookies, append
+Open `http://127.0.0.1:8080/` and log in. Both ports are published only on
+host loopback. If local HTTP login requires insecure cookies, append
 `remote --host 0.0.0.0 --port 8080 --allow-insecure-http` after the image name;
-keep the loopback port mapping.
+keep the loopback port mappings.
 
 To update an existing container, rebuild the image and recreate the container;
-the `latest` tag does not update a running container automatically.
+the `latest` tag does not update a running container automatically. The bind
+mounts keep the configuration, browser profile, sessions, and trash after
+the container is removed.
+
+### 5. Set up logins with VNC
+
+In another terminal, start the VNC browser inside the running container:
+
+```sh
+podman exec -it tcode-remote \
+  /usr/local/bin/docker-entrypoint.sh browser --vnc --vnc-bind-host 0.0.0.0
+```
+
+Open this URL on the host:
+
+```text
+http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale&path=websockify
+```
+
+The noVNC page has no authentication. Anyone who can reach it can control
+the browser and its logged-in accounts. `--vnc-bind-host 0.0.0.0` allows the
+container port mapping to reach noVNC. Keep the host publication on
+`127.0.0.1:6080:6080`. Use local access or a user-managed tunnel.
+
+VNC mode reuses the profile at `/home/tcode/.tcode/chrome`. The browser
+profile bind mount keeps the profile after the container stops.
+VNC mode stops the default local browser-server and holds the profile while
+you log in. Avoid `web_search` and `web_fetch` calls during this session.
+
+When done, press Ctrl+C in the terminal that runs `podman exec`. Chromium
+closes and saves the profile before VNC stops. Wait for the saved-session
+message and command exit. The remote web UI stays running, and its next web
+tool call can restart the browser-server with the saved logins. If shutdown
+reports an error, profile changes may not be saved.
 
 ### Docker alternative
 
-For conventional Linux Docker without user-namespace remapping, build as your
-non-root host user:
+For conventional Linux Docker without user-namespace remapping, build from
+the repository root as your non-root host user:
 
 ```sh
-./build-docker-web-ui.sh docker \
-  --build-arg TCODE_UID="$(id -u)" --build-arg TCODE_GID="$(id -g)"
+docker build -f Dockerfile-WebUI \
+  --build-arg GIT_HASH="$(git rev-parse --short HEAD)" \
+  --build-arg TCODE_UID="$(id -u)" --build-arg TCODE_GID="$(id -g)" \
+  -t tcode-remote:latest .
 ```
 
-Prepare a fresh, host-owned `~/tcode-web-vol-docker` using the same copying
-steps; do not reuse the Podman-owned copy. Adapt both setup commands above to
-use `docker`, the image `tcode-remote:latest`, and the mount
-`-v ~/tcode-web-vol-docker:/home/tcode/.tcode:rw` without Podman's `:U` option.
-Keep the same persistent session and trash paths, then start the server:
+These build arguments match the container user to your host UID/GID. Use
+the three dedicated host directories selected in step 2. For both setup
+commands in step 3, use `docker run`, remove
+`--userns=keep-id:uid=1000,gid=1000`, and use the image
+`tcode-remote:latest`. Keep the same three bind mounts and container-visible
+session and trash paths. Run only one deployment at a time against these
+directories.
+
+Then start the server:
 
 ```sh
-docker run --rm --init --name tcode-remote -p 127.0.0.1:8080:8080 -v ~/tcode-web-vol-docker:/home/tcode/.tcode:rw tcode-remote:latest
+docker run --rm --init --name tcode-remote \
+  -p 127.0.0.1:8080:8080 \
+  -p 127.0.0.1:6080:6080 \
+  -v "$(pwd)/tcode-config:/home/tcode/.tcode:rw" \
+  -v "$(pwd)/browser-profile:/home/tcode/.tcode/chrome:rw" \
+  -v "$(pwd)/web-sessions:/home/tcode/.tcode/sessions:rw" \
+  tcode-remote:latest
 ```
+
+Start VNC from another terminal:
+
+```sh
+docker exec -it tcode-remote \
+  /usr/local/bin/docker-entrypoint.sh browser --vnc --vnc-bind-host 0.0.0.0
+```
+
+Use the same noVNC URL and Ctrl+C shutdown steps as in step 5. Keep both
+port mappings on host loopback.

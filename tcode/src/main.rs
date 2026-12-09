@@ -75,6 +75,7 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -184,6 +185,27 @@ fn non_empty_session_name(value: &str) -> std::result::Result<String, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VncSize {
+    width: u32,
+    height: u32,
+}
+
+impl FromStr for VncSize {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        const ERROR: &str = "VNC size must be WIDTHxHEIGHT, with each dimension between 1 and 8192";
+        let (width, height) = value.split_once('x').ok_or_else(|| ERROR.to_string())?;
+        let width = width.parse::<u32>().map_err(|_| ERROR.to_string())?;
+        let height = height.parse::<u32>().map_err(|_| ERROR.to_string())?;
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+            return Err(ERROR.to_string());
+        }
+        Ok(Self { width, height })
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Start the server only (for standalone mode)
@@ -206,7 +228,23 @@ enum Commands {
         tool_call_id: String,
     },
     /// Launch Chrome browser with persistent profile for login setup
-    Browser,
+    Browser {
+        /// Serve the browser through a VNC web UI
+        #[arg(long)]
+        vnc: bool,
+
+        /// TCP port for the VNC web UI
+        #[arg(long, value_name = "PORT", default_value_t = 6080, value_parser = clap::value_parser!(u16).range(1..), requires = "vnc")]
+        vnc_port: u16,
+
+        /// IPv4 address for the VNC web UI
+        #[arg(long, value_name = "IPV4", default_value_t = Ipv4Addr::LOCALHOST, requires = "vnc")]
+        vnc_bind_host: Ipv4Addr,
+
+        /// Screen and browser window size, WIDTHxHEIGHT (1-8192 per dimension)
+        #[arg(long, value_name = "WxH", default_value = "1440x900", requires = "vnc")]
+        vnc_size: VncSize,
+    },
     /// Authenticate with Claude via OAuth and get an API key
     ClaudeAuth,
     /// Authenticate with OpenAI via OAuth (Codex subscription)
@@ -1450,7 +1488,20 @@ async fn main() -> Result<()> {
                 approve_ui::ApproveResult::ViewPopup => std::process::exit(10),
             }
         }
-        Some(Commands::Browser) => run_browser().await,
+        Some(Commands::Browser {
+            vnc,
+            vnc_port,
+            vnc_bind_host,
+            vnc_size,
+        }) => {
+            let options = vnc.then_some(browser_server::vnc::VncOptions {
+                bind_host: vnc_bind_host,
+                port: vnc_port,
+                width: vnc_size.width,
+                height: vnc_size.height,
+            });
+            run_browser(options).await
+        }
         Some(Commands::ClaudeAuth) => claude_auth::run(profile.as_deref()).await,
         Some(Commands::OpenaiAuth) => openai_auth::run(profile.as_deref()).await,
         Some(Commands::Config) => config_wizard::run(profile.as_deref(), false),
@@ -1596,7 +1647,7 @@ fn init_tracing(session_id: &str) {
         .init();
 }
 
-async fn run_browser() -> Result<()> {
+async fn run_browser(vnc: Option<browser_server::vnc::VncOptions>) -> Result<()> {
     use tools::browser_client::BrowserClient;
 
     let socket_path = browser_server_socket_path();
@@ -1643,7 +1694,10 @@ async fn run_browser() -> Result<()> {
         );
     }
 
-    browser_server::browser::launch_interactive().await
+    match vnc {
+        Some(options) => browser_server::vnc::launch_interactive_vnc(options).await,
+        None => browser_server::browser::launch_interactive().await,
+    }
 }
 
 async fn run_unified(

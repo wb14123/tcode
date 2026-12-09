@@ -879,16 +879,18 @@ dependencies = [
  "headless_chrome",
  "hyper 1.13.0",
  "hyper-util",
+ "nix 0.32.0",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tokio",
- "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "tungstenite",
  "url",
  "urlencoding",
+ "uuid",
 ]
 
 [[package]]

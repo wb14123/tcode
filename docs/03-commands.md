@@ -159,7 +159,27 @@ Press Ctrl+C to exit when done.
 
 ```
 tcode browser
+tcode browser --vnc --vnc-port 6080 --vnc-size 1440x900
 ```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--vnc` | off | Serve the browser through the noVNC web UI. Linux only. |
+| `--vnc-port <PORT>` | `6080` | TCP port for the noVNC page and WebSocket. Range: 1-65535. Requires `--vnc`. |
+| `--vnc-bind-host <IPV4>` | `127.0.0.1` | IPv4 address for the noVNC listener. Requires `--vnc`. |
+| `--vnc-size <WxH>` | `1440x900` | Virtual screen and browser window size. Each dimension must be 1-8192. Requires `--vnc`. |
+
+VNC mode prints a URL with this format:
+
+```text
+http://<display-host>:<vnc-port>/vnc.html?autoconnect=true&resize=scale&path=websockify
+```
+
+`<display-host>` is the bind address, or `127.0.0.1` when the bind address
+is `0.0.0.0`. The noVNC page has no authentication and gives full control of
+the browser and its logged-in accounts. Keep access on loopback or use a
+user-managed tunnel. See [VNC mode](06-browser.md#vnc-mode) for packages,
+profile saving, and shutdown.
 
 ---
 
