@@ -10,4 +10,5 @@ rm -f -- \
     "$profile_dir/SingletonSocket" \
     "$profile_dir/SingletonCookie"
 
-exec tcode "$@"
+# tini becomes PID 1. It forwards signals and reaps orphaned child processes.
+exec tini -- tcode "$@"

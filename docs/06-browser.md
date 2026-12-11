@@ -85,10 +85,36 @@ in once — your sessions carry over across tcode restarts. Run this setup
 before using web-only sessions if you need logged-in search or page
 access.
 
-The command requests shutdown of the default local browser-server before
-opening a visible browser window. Stop any other browser processes using
-this profile and avoid using other tcode sessions during setup. When
-finished, close the browser window and press Ctrl+C in the terminal.
+Chrome keeps lock files in the profile while a browser uses the profile. tcode
+classifies this lock at each launch. It removes a stale lock by itself and
+prints a warning, so no manual file deletion is necessary. A live Chromium
+process that uses the profile stops the launch with an error that names the
+owner PID:
+
+```text
+Chrome profile is locked by a live Chromium process (pid <pid>, profile <path>). Stop that process, then retry.
+```
+
+Never run two browser processes on the same profile at the same time.
+
+The headless browser closes gracefully. After 60 s without an open tab it
+asks Chrome to close and waits up to 5 s for the process to exit. It does
+the same when the browser-server exits and before it restarts after a failed
+tab. A clean exit removes the lock files from the profile.
+
+`tcode browser` requests shutdown of the default local browser-server before
+it opens a visible browser window. It then waits up to 10 s for the profile
+to become free. Stop a browser-server that uses a custom `--socket` path
+manually, for example with `pkill -f browser-server`. Stop any other browser
+processes using this profile and avoid using other tcode sessions during
+setup. When finished, close the browser window and press Ctrl+C in the
+terminal.
+
+If the profile stays locked, the command reports:
+
+```text
+The browser-server did not release the Chrome profile within 10s. If a browser-server runs on a custom --socket path, stop it manually (for example: pkill -f browser-server). Lock file: <path>
+```
 
 ### Container profile copies
 

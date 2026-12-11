@@ -14,11 +14,12 @@ use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::Pid;
 use tungstenite::Message;
 
+use crate::browser::process_control::{
+    close_chromium_process, observe_chromium_exit, request_chromium_close, wait_for_chromium_exit,
+};
 use crate::vnc::{
-    VncOptions, VncSession, close_chromium_process, interrupt_signal, lowest_free_display,
-    observe_chromium_exit, proc_stat_has_live_group_member, request_chromium_close,
-    validate_proc_group_view, vnc_url, wait_for_chromium_exit, websockify_args, x11vnc_args,
-    xvfb_args,
+    VncOptions, VncSession, interrupt_signal, lowest_free_display, proc_stat_has_live_group_member,
+    validate_proc_group_view, vnc_url, websockify_args, x11vnc_args, xvfb_args,
 };
 
 pub(crate) struct TestDir(PathBuf);

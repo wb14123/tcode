@@ -1,9 +1,27 @@
+use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::sync::{Arc, Barrier};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::browser;
+use crate::browser::{
+    LockOwnerProbe, ProfileLockState, classify_lock_target, lock_owner_from_cmdline,
+};
 use crate::vnc_tests::TestDir;
+
+fn write_lock_symlink(profile: &Path, target: &str) -> Result<()> {
+    symlink(target, profile.join("SingletonLock"))?;
+    Ok(())
+}
+
+/// Return the PID of a child that has exited and has been reaped.
+fn dead_child_pid() -> Result<u32> {
+    let mut child = std::process::Command::new("true").spawn()?;
+    let pid = child.id();
+    child.wait()?;
+    Ok(pid)
+}
 
 #[test]
 fn prepare_profile_creates_nested_directory() -> Result<()> {
@@ -25,29 +43,227 @@ fn prepare_profile_rejects_a_file() -> Result<()> {
 }
 
 #[test]
-fn check_profile_lock_at_accepts_an_unlocked_profile() -> Result<()> {
+fn profile_lock_state_reports_an_unlocked_profile() -> Result<()> {
     let dir = TestDir::new()?;
-    browser::check_profile_lock_at(dir.path())?;
+    assert_eq!(
+        browser::profile_lock_state(dir.path())?,
+        ProfileLockState::Unlocked
+    );
+    assert_eq!(browser::prepare_profile(dir.path())?, dir.path());
     Ok(())
 }
 
 #[test]
-fn check_profile_lock_at_rejects_an_existing_lock() -> Result<()> {
+fn profile_lock_state_reports_a_regular_file_lock_as_stale() -> Result<()> {
     let dir = TestDir::new()?;
     std::fs::write(dir.path().join("SingletonLock"), b"locked")?;
-    let error = browser::check_profile_lock_at(dir.path()).expect_err("the profile is locked");
-    assert!(format!("{error:#}").contains("Chrome profile is already locked"));
-    assert!(browser::prepare_profile(dir.path()).is_err());
+    let state = browser::profile_lock_state(dir.path())?;
+    assert!(matches!(state, ProfileLockState::Stale { .. }), "{state:?}");
     Ok(())
 }
 
 #[test]
-fn check_profile_lock_at_rejects_a_dangling_symlink() -> Result<()> {
+fn profile_lock_state_reports_an_unparsable_lock_target_as_stale() -> Result<()> {
     let dir = TestDir::new()?;
-    std::os::unix::fs::symlink("host-12345", dir.path().join("SingletonLock"))?;
-    let error = browser::check_profile_lock_at(dir.path()).expect_err("the profile is locked");
-    assert!(format!("{error:#}").contains("Chrome profile is already locked"));
-    assert!(browser::prepare_profile(dir.path()).is_err());
+    write_lock_symlink(dir.path(), "host-notapid")?;
+    let state = browser::profile_lock_state(dir.path())?;
+    assert!(matches!(state, ProfileLockState::Stale { .. }), "{state:?}");
+    Ok(())
+}
+
+#[test]
+fn profile_lock_state_reports_a_lock_target_without_a_pid_as_stale() -> Result<()> {
+    let dir = TestDir::new()?;
+    write_lock_symlink(dir.path(), "myhost")?;
+    let state = browser::profile_lock_state(dir.path())?;
+    assert!(matches!(state, ProfileLockState::Stale { .. }), "{state:?}");
+    Ok(())
+}
+
+#[test]
+fn parse_lock_target_keeps_a_hyphen_in_the_hostname() {
+    assert_eq!(
+        browser::parse_lock_target("my-host-4242"),
+        Some((4242, "my-host"))
+    );
+    assert_eq!(browser::parse_lock_target("host"), None);
+    assert_eq!(browser::parse_lock_target("host-"), None);
+    assert_eq!(browser::parse_lock_target("-4242"), Some((4242, "")));
+}
+
+#[test]
+fn profile_lock_state_reports_a_dead_owner_as_stale() -> Result<()> {
+    let dir = TestDir::new()?;
+    let pid = dead_child_pid()?;
+    write_lock_symlink(dir.path(), &format!("test-host-{pid}"))?;
+    let state = browser::profile_lock_state(dir.path())?;
+    let ProfileLockState::Stale { reason } = &state else {
+        panic!("a dead owner must be stale, got {state:?}");
+    };
+    assert!(reason.contains(&pid.to_string()), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn classify_lock_target_skips_the_probe_for_an_invalid_pid() {
+    let state = classify_lock_target(Some("host-4294967295"), |_| {
+        panic!("the probe must not run for an invalid PID")
+    });
+    assert!(matches!(state, ProfileLockState::Stale { .. }), "{state:?}");
+}
+
+#[test]
+fn lock_owner_from_cmdline_rejects_a_foreign_process() -> Result<()> {
+    let dir = TestDir::new()?;
+    assert_eq!(
+        lock_owner_from_cmdline(b"sleep\x0060\x00", dir.path()),
+        LockOwnerProbe::OtherProcess
+    );
+    // A live PID that belongs to a foreign process is a stale lock.
+    let pid = std::process::id();
+    let state = classify_lock_target(Some(&format!("test-host-{pid}")), |probed| {
+        assert_eq!(probed, pid);
+        LockOwnerProbe::OtherProcess
+    });
+    assert!(matches!(state, ProfileLockState::Stale { .. }), "{state:?}");
+    Ok(())
+}
+
+#[test]
+fn lock_owner_from_cmdline_rejects_another_profile() -> Result<()> {
+    let dir = TestDir::new()?;
+    assert_eq!(
+        lock_owner_from_cmdline(b"chromium\0--user-data-dir=/somewhere/else\0", dir.path()),
+        LockOwnerProbe::OtherProcess
+    );
+    assert_eq!(
+        lock_owner_from_cmdline(b"chromium\0--user-data-dir=\0", dir.path()),
+        LockOwnerProbe::OtherProcess
+    );
+    Ok(())
+}
+
+#[test]
+fn lock_owner_from_cmdline_accepts_the_profile() -> Result<()> {
+    let dir = TestDir::new()?;
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile)?;
+    let profile_text = profile.to_str().context("the test path is UTF-8")?;
+    let cmdline = format!("chromium\0--headless\0--user-data-dir={profile_text}\0");
+    assert_eq!(
+        lock_owner_from_cmdline(cmdline.as_bytes(), &profile),
+        LockOwnerProbe::Chromium
+    );
+    Ok(())
+}
+
+#[test]
+fn lock_owner_from_cmdline_requires_a_chromium_binary() -> Result<()> {
+    let dir = TestDir::new()?;
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile)?;
+    let profile_text = profile.to_str().context("the test path is UTF-8")?;
+    let cmdline = format!("sleep\0--user-data-dir={profile_text}\0");
+    assert_eq!(
+        lock_owner_from_cmdline(cmdline.as_bytes(), &profile),
+        LockOwnerProbe::OtherProcess
+    );
+    Ok(())
+}
+
+#[test]
+fn lock_owner_from_cmdline_rejects_invalid_utf8() -> Result<()> {
+    let dir = TestDir::new()?;
+    assert_eq!(
+        lock_owner_from_cmdline(b"chromium\0--user-data-dir=\xff\0", dir.path()),
+        LockOwnerProbe::Unknown
+    );
+    Ok(())
+}
+
+#[test]
+fn classify_lock_target_reports_a_live_chromium() {
+    let pid = std::process::id();
+    let state = classify_lock_target(Some(&format!("test-host-{pid}")), |probed| {
+        assert_eq!(probed, pid);
+        LockOwnerProbe::Chromium
+    });
+    assert_eq!(state, ProfileLockState::Live { pid });
+}
+
+#[test]
+fn classify_lock_target_reports_an_unknown_owner_as_live() {
+    let state = classify_lock_target(Some("test-host-4242"), |_| LockOwnerProbe::Unknown);
+    assert_eq!(state, ProfileLockState::Live { pid: 4242 });
+}
+
+#[test]
+fn prepare_profile_removes_a_stale_lock() -> Result<()> {
+    let dir = TestDir::new()?;
+    let pid = dead_child_pid()?;
+    write_lock_symlink(dir.path(), &format!("test-host-{pid}"))?;
+    std::fs::write(dir.path().join("SingletonSocket"), b"socket")?;
+    std::fs::write(dir.path().join("SingletonCookie"), b"cookie")?;
+
+    assert_eq!(browser::prepare_profile(dir.path())?, dir.path());
+    assert!(!dir.path().join("SingletonLock").exists());
+    assert!(!dir.path().join("SingletonSocket").exists());
+    assert!(!dir.path().join("SingletonCookie").exists());
+    Ok(())
+}
+
+#[test]
+fn prepare_profile_ignores_missing_singleton_entries() -> Result<()> {
+    let dir = TestDir::new()?;
+    let pid = dead_child_pid()?;
+    write_lock_symlink(dir.path(), &format!("test-host-{pid}"))?;
+
+    assert_eq!(browser::prepare_profile(dir.path())?, dir.path());
+    assert!(!dir.path().join("SingletonLock").exists());
+    Ok(())
+}
+
+#[test]
+fn live_lock_error_names_the_owner() -> Result<()> {
+    let dir = TestDir::new()?;
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile)?;
+    let pid = std::process::id();
+    let error = ProfileLockState::Live { pid }
+        .ensure_available(&profile)
+        .expect_err("a live lock blocks the launch");
+    let message = format!("{error:#}");
+    assert!(message.contains(&pid.to_string()), "{message}");
+    assert!(
+        message.contains(&profile.display().to_string()),
+        "{message}"
+    );
+    assert!(
+        ProfileLockState::Unlocked
+            .ensure_available(&profile)
+            .is_ok()
+    );
+    Ok(())
+}
+
+/// A graceful close lets Chromium remove the singleton files of its profile.
+#[test]
+#[ignore = "requires Chrome/Chromium installed on the host and a non-root user"]
+fn graceful_shutdown_leaves_no_singleton_files() -> Result<()> {
+    let dir = TestDir::new()?;
+    let profile = dir.path().join("profile");
+
+    let browser = browser::launch_browser(&profile)?;
+    browser::close_browser_gracefully(&browser)?;
+    drop(browser);
+
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        assert!(
+            !profile.join(name).exists(),
+            "{name} must be removed by the Chromium shutdown"
+        );
+    }
+    assert!(profile.is_dir(), "the profile directory must remain");
     Ok(())
 }
 

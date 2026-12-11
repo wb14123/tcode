@@ -1,3 +1,5 @@
+pub(crate) mod process_control;
+
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,12 +8,223 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use headless_chrome::{Browser, LaunchOptions, Tab};
+use nix::errno::Errno;
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use tracing::warn;
+
+use self::process_control::{close_chromium_process, request_chromium_close};
 
 const WAIT_FOR_IDLE_JS: &str = include_str!("wait-for-idle.js");
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROFILE_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Files that Chromium creates in its profile directory while it owns the profile.
+const SINGLETON_ENTRIES: [&str; 3] = ["SingletonLock", "SingletonSocket", "SingletonCookie"];
+
+/// State of the Chromium profile lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileLockState {
+    /// No `SingletonLock` entry exists.
+    Unlocked,
+    /// An entry exists, but no live Chromium process owns it. It is safe to remove.
+    Stale { reason: String },
+    /// A live Chromium process uses this profile.
+    Live { pid: u32 },
+}
+
+impl ProfileLockState {
+    /// Return an error when a live Chromium process owns the profile.
+    pub fn ensure_available(&self, profile: &Path) -> Result<()> {
+        match self {
+            Self::Live { pid } => bail!(
+                "Chrome profile is locked by a live Chromium process (pid {pid}, profile {}). \
+                 Stop that process, then retry.",
+                profile.display()
+            ),
+            Self::Unlocked | Self::Stale { .. } => Ok(()),
+        }
+    }
+}
+
+/// Result of an identity check against the process that owns a lock entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockOwnerProbe {
+    /// No process has this PID.
+    Dead,
+    /// A live process has this PID, but it is not Chromium for this profile.
+    OtherProcess,
+    /// A live Chromium process uses this profile.
+    Chromium,
+    /// The identity cannot be determined.
+    Unknown,
+}
+
+/// Split a lock target of the form `<hostname>-<pid>`.
+///
+/// The split uses the last `-`, because a hostname can contain `-`.
+pub(crate) fn parse_lock_target(target: &str) -> Option<(u32, &str)> {
+    let (hostname, pid) = target.rsplit_once('-')?;
+    let pid = pid.parse::<u32>().ok()?;
+    Some((pid, hostname))
+}
+
+/// Decide the lock state from a symlink target and a process probe.
+///
+/// `target` is `None` when the lock entry is not a readable symlink target.
+pub(crate) fn classify_lock_target(
+    target: Option<&str>,
+    probe: impl FnOnce(u32) -> LockOwnerProbe,
+) -> ProfileLockState {
+    let Some(target) = target else {
+        return ProfileLockState::Stale {
+            reason: "the lock entry is not a readable symlink".to_string(),
+        };
+    };
+    let Some((pid, hostname)) = parse_lock_target(target) else {
+        return ProfileLockState::Stale {
+            reason: format!("the lock target {target:?} does not name an owner PID"),
+        };
+    };
+    if pid == 0 || pid > i32::MAX as u32 {
+        return ProfileLockState::Stale {
+            reason: format!("the lock target {target:?} has an invalid owner PID"),
+        };
+    }
+    match probe(pid) {
+        LockOwnerProbe::Dead => ProfileLockState::Stale {
+            reason: format!("owner pid {pid} on host {hostname} is not alive"),
+        },
+        LockOwnerProbe::OtherProcess => ProfileLockState::Stale {
+            reason: format!("owner pid {pid} on host {hostname} is not a Chromium process"),
+        },
+        LockOwnerProbe::Chromium | LockOwnerProbe::Unknown => ProfileLockState::Live { pid },
+    }
+}
+
+/// Check whether a process command line names a Chromium binary for `profile`.
+///
+/// The command line is NUL separated, as in `/proc/<pid>/cmdline`.
+pub(crate) fn lock_owner_from_cmdline(cmdline: &[u8], profile: &Path) -> LockOwnerProbe {
+    let Ok(cmdline) = std::str::from_utf8(cmdline) else {
+        return LockOwnerProbe::Unknown;
+    };
+    let mut args = cmdline.split('\0');
+    let Some(binary) = args.next() else {
+        return LockOwnerProbe::OtherProcess;
+    };
+    let is_chromium = Path::new(binary)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().contains("chrom"));
+    if !is_chromium {
+        return LockOwnerProbe::OtherProcess;
+    }
+    if args.any(|arg| user_data_dir_matches(arg, profile)) {
+        LockOwnerProbe::Chromium
+    } else {
+        LockOwnerProbe::OtherProcess
+    }
+}
+
+/// Check whether one command line argument selects `profile` as the user data dir.
+fn user_data_dir_matches(arg: &str, profile: &Path) -> bool {
+    let Some(value) = arg.strip_prefix("--user-data-dir=") else {
+        return false;
+    };
+    if value.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(value);
+    if candidate == profile {
+        return true;
+    }
+    match (candidate.canonicalize(), profile.canonicalize()) {
+        (Ok(candidate), Ok(profile)) => candidate == profile,
+        _ => false,
+    }
+}
+
+/// Identify the process that owns a profile lock.
+///
+/// A live PID is checked against its command line where the process table is
+/// readable. Other platforms have no such check, so a live PID is reported as an
+/// unknown owner.
+fn probe_lock_owner(pid: u32, profile: &Path) -> LockOwnerProbe {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return LockOwnerProbe::Unknown;
+    };
+    let pid = Pid::from_raw(raw_pid);
+    match kill(pid, None) {
+        Ok(()) | Err(Errno::EPERM) => {}
+        Err(Errno::ESRCH) => return LockOwnerProbe::Dead,
+        Err(error) => {
+            tracing::warn!("Failed to probe process {pid}: {error}");
+            return LockOwnerProbe::Unknown;
+        }
+    }
+    if profile.to_str().is_none() {
+        return LockOwnerProbe::Unknown;
+    }
+    let path = format!("/proc/{pid}/cmdline");
+    match std::fs::read(&path) {
+        Ok(cmdline) => lock_owner_from_cmdline(&cmdline, profile),
+        Err(error) => {
+            tracing::debug!("Failed to read {path}: {error}");
+            LockOwnerProbe::Unknown
+        }
+    }
+}
+
+/// Classify the Chromium profile lock without changing the file system.
+pub fn profile_lock_state(profile: &Path) -> Result<ProfileLockState> {
+    let lock = profile.join("SingletonLock");
+    let metadata = match std::fs::symlink_metadata(&lock) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProfileLockState::Unlocked);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to read the Chrome profile lock {lock:?}"));
+        }
+    };
+    if !metadata.file_type().is_symlink() {
+        return Ok(ProfileLockState::Stale {
+            reason: "the lock entry is not a symlink".to_string(),
+        });
+    }
+    let target = match std::fs::read_link(&lock) {
+        Ok(target) => target.to_str().map(str::to_owned),
+        Err(error) => {
+            warn!("Failed to read the Chrome profile lock target {lock:?}: {error}");
+            None
+        }
+    };
+    Ok(classify_lock_target(target.as_deref(), |pid| {
+        probe_lock_owner(pid, profile)
+    }))
+}
+
+/// Remove the singleton files of a stale lock. Missing files are not an error.
+fn remove_singleton_entries(profile: &Path) -> Result<()> {
+    for name in SINGLETON_ENTRIES {
+        let entry = profile.join(name);
+        match std::fs::remove_file(&entry) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to remove the stale Chrome profile lock {entry:?}")
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 struct BrowserState {
     browser: Option<Browser>,
@@ -56,22 +269,77 @@ pub fn chrome_data_dir() -> PathBuf {
 pub(crate) fn prepare_profile(path: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(path)
         .with_context(|| format!("Failed to create Chrome profile directory {path:?}"))?;
-    check_profile_lock_at(path)?;
+    match profile_lock_state(path)? {
+        ProfileLockState::Unlocked => {}
+        ProfileLockState::Stale { reason } => {
+            let lock = path.join("SingletonLock");
+            warn!("Removing a stale Chrome profile lock ({lock:?}: {reason})");
+            remove_singleton_entries(path)?;
+        }
+        state @ ProfileLockState::Live { .. } => {
+            return state.ensure_available(path).map(|()| path.to_path_buf());
+        }
+    }
     Ok(path.to_path_buf())
 }
 
-pub(crate) fn check_profile_lock_at(path: &Path) -> Result<()> {
-    let lock_file = path.join("SingletonLock");
-    match std::fs::symlink_metadata(&lock_file) {
-        Ok(_) => anyhow::bail!(
-            "Chrome profile is already locked by another process ({lock_file:?}). \
-             Stop the other browser-server instance or remove the lock file, then retry."
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            Err(error).with_context(|| format!("Failed to check Chrome profile lock {lock_file:?}"))
+/// Wait until no live Chromium process owns `profile`.
+///
+/// An unlocked profile and a stale lock both return `Ok`. The function does not
+/// change the file system.
+pub async fn wait_for_profile_release(profile: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match profile_lock_state(profile)? {
+            ProfileLockState::Unlocked | ProfileLockState::Stale { .. } => return Ok(()),
+            ProfileLockState::Live { .. } => {}
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "The browser-server did not release the Chrome profile within {timeout:?}. \
+                 If a browser-server runs on a custom --socket path, stop it manually \
+                 (for example: pkill -f browser-server). Lock file: {}",
+                profile.join("SingletonLock").display()
+            );
+        }
+        tokio::time::sleep(PROFILE_RELEASE_POLL_INTERVAL.min(remaining)).await;
     }
+}
+
+/// Close the Chromium process of `browser` and wait for it to exit.
+///
+/// The singleton files are left in place. Chromium removes them during a clean
+/// shutdown, and the next launch removes a leftover lock.
+pub(crate) fn close_browser_gracefully(browser: &Browser) -> Result<()> {
+    let process_id = browser
+        .get_process_id()
+        .context("The browser has no owned Chromium child process")?;
+    let raw_pid = i32::try_from(process_id)
+        .with_context(|| format!("The Chromium process ID {process_id} is out of range"))?;
+    let pid = Pid::from_raw(raw_pid);
+    close_chromium_process(pid, GRACEFUL_CLOSE_TIMEOUT, || {
+        request_chromium_close(&browser.get_ws_url(), GRACEFUL_CLOSE_TIMEOUT)
+            .with_context(|| format!("Failed to request the close of Chromium process {pid}"))
+    })
+    .context("Failed to close the Chromium browser")
+}
+
+/// Launch a headless browser that uses `profile` as its user data directory.
+pub(crate) fn launch_browser(profile: &Path) -> Result<Browser> {
+    // SAFETY: Remove LD_PRELOAD to bypass proxychains4 - Chrome's multi-process architecture
+    // doesn't work with proxychains4's LD_PRELOAD interception.
+    unsafe { std::env::remove_var("LD_PRELOAD") };
+
+    let data_dir = prepare_profile(profile)?;
+
+    let launch_options = LaunchOptions {
+        user_data_dir: Some(data_dir),
+        headless: true,
+        idle_browser_timeout: Duration::from_secs(600),
+        ..LaunchOptions::default()
+    };
+    Browser::new(launch_options)
 }
 
 /// Extract the snap package name from a binary path like
@@ -130,19 +398,7 @@ impl Drop for TabGuard {
 }
 
 fn create_browser() -> Result<Browser> {
-    // SAFETY: Remove LD_PRELOAD to bypass proxychains4 - Chrome's multi-process architecture
-    // doesn't work with proxychains4's LD_PRELOAD interception.
-    unsafe { std::env::remove_var("LD_PRELOAD") };
-
-    let data_dir = prepare_profile(&chrome_data_dir())?;
-
-    let launch_options = LaunchOptions {
-        user_data_dir: Some(data_dir),
-        headless: true,
-        idle_browser_timeout: Duration::from_secs(600),
-        ..LaunchOptions::default()
-    };
-    Browser::new(launch_options)
+    launch_browser(&chrome_data_dir())
 }
 
 fn ensure_checker_thread(idle_timeout: Duration) {
@@ -159,8 +415,15 @@ fn ensure_checker_thread(idle_timeout: Duration) {
                     return;
                 }
                 if state.active_tabs == 0 && state.last_activity.elapsed() >= idle_timeout {
-                    state.browser.take();
+                    let browser = state.browser.take();
                     CHECKER_RUNNING.store(false, Ordering::SeqCst);
+                    // Close while the state lock is held, so no request starts a
+                    // new browser before the old Chromium releases the profile.
+                    if let Some(browser) = browser
+                        && let Err(error) = close_browser_gracefully(&browser)
+                    {
+                        warn!("Failed to close the idle Chromium browser: {error:#}");
+                    }
                     return;
                 }
             }
@@ -168,13 +431,18 @@ fn ensure_checker_thread(idle_timeout: Duration) {
     }
 }
 
-/// Explicitly shut down the shared browser, killing the Chrome process.
+/// Explicitly shut down the shared browser, closing the Chrome process.
 /// Call this before process exit to prevent orphaned Chrome processes,
 /// since Rust does not run destructors on statics.
 pub fn shutdown_browser() {
-    {
-        let mut state = BROWSER_STATE.lock();
-        state.browser.take();
+    // Keep the state lock held during the close, so no request starts a new
+    // browser before the old Chromium releases the profile.
+    let mut state = BROWSER_STATE.lock();
+    let Some(browser) = state.browser.take() else {
+        return;
+    };
+    if let Err(error) = close_browser_gracefully(&browser) {
+        warn!("Failed to close the Chromium browser on shutdown: {error:#}");
     }
 }
 
@@ -223,14 +491,23 @@ pub fn open_tab(url: &str) -> Result<TabGuard> {
         }
 
         // Try to open a new tab; if it fails, the browser may have crashed — restart once
-        let browser = state
-            .browser
-            .as_ref()
-            .expect("browser was just ensured above");
-        let tab = match browser.new_tab() {
+        let new_tab = {
+            let browser = state
+                .browser
+                .as_ref()
+                .expect("browser was just ensured above");
+            browser.new_tab()
+        };
+        let tab = match new_tab {
             Ok(tab) => tab,
-            Err(_) => {
-                state.browser.take();
+            Err(error) => {
+                warn!("Failed to open a tab, restarting the browser: {error}");
+                // Close the failed browser before the new launch reads the profile lock.
+                if let Some(browser) = state.browser.take()
+                    && let Err(error) = close_browser_gracefully(&browser)
+                {
+                    warn!("Failed to close the failed Chromium browser: {error:#}");
+                }
                 state.browser = Some(create_browser()?);
                 state
                     .browser

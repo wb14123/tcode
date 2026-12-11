@@ -44,15 +44,15 @@ COPY tree-sitter-tcode/queries/ ./tree-sitter-tcode/queries/
 COPY --from=assets /build/tree-sitter-tcode/ ./tree-sitter-tcode/
 COPY --from=assets /build/tcode-web/frontend/dist/ ./tcode-web/frontend/dist/
 
-# Deliberately use the debug profile, not release. Omit debug symbols and
-# incremental caches to reduce build storage and the installed binary sizes.
-ENV CARGO_PROFILE_DEV_DEBUG=0 \
-    CARGO_INCREMENTAL=0
+# Build the optimized release profile. Release already omits debug symbols and
+# incremental compilation, which keeps build storage and installed binary
+# sizes down.
+ENV CARGO_INCREMENTAL=0
 
 # .git is excluded from the context. build.rs only overrides GIT_HASH when
 # git produces a hash, so supply it directly to rustc through Cargo's env.
 ARG GIT_HASH=unknown
-RUN GIT_HASH="${GIT_HASH}" cargo build --locked \
+RUN GIT_HASH="${GIT_HASH}" cargo build --locked --release \
     --package tcode --bin tcode \
     --package browser-server --bin browser-server \
     --features tcode/bundled-frontend
@@ -69,6 +69,7 @@ RUN apt-get update \
         fonts-noto-color-emoji \
         novnc \
         openbox \
+        tini \
         websockify \
         x11vnc \
         xfonts-base \
@@ -89,8 +90,8 @@ RUN test "${TCODE_UID}" -gt 0 \
 
 # browser-server must be a sibling of tcode. Include the generated parser
 # library in the same installation layout as install-from-source.sh.
-COPY --from=builder /build/target/debug/tcode /build/target/debug/browser-server /usr/local/bin/
-COPY --from=builder /build/target/debug/libtree-sitter-tcode.so /usr/local/lib/
+COPY --from=builder /build/target/release/tcode /build/target/release/browser-server /usr/local/bin/
+COPY --from=builder /build/target/release/libtree-sitter-tcode.so /usr/local/lib/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 

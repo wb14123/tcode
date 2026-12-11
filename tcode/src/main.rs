@@ -1651,6 +1651,7 @@ async fn run_browser(vnc: Option<browser_server::vnc::VncOptions>) -> Result<()>
     use tools::browser_client::BrowserClient;
 
     let socket_path = browser_server_socket_path();
+    let mut stopped_default_server = false;
     if socket_path.exists() {
         let client = BrowserClient::unix(socket_path.clone())?;
         if client.health_check().await {
@@ -1674,24 +1675,22 @@ async fn run_browser(vnc: Option<browser_server::vnc::VncOptions>) -> Result<()>
                 );
             }
             println!("Browser-server stopped.");
-            // Give Chrome a brief moment to release the SingletonLock file.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopped_default_server = true;
         }
     }
 
-    // If the profile lock is still held, another browser-server (possibly on a
-    // non-default --socket path) or a stale lock file is blocking us. Produce
-    // a helpful error instead of letting `launch_interactive` emit a generic one.
-    let lock_file = browser_server::browser::chrome_data_dir().join("SingletonLock");
-    if lock_file.exists() {
-        anyhow::bail!(
-            "Chrome profile is locked ({}).\n\
-             If a browser-server is running on a custom --socket path, stop it manually \
-             (e.g. `pkill -f browser-server`).\n\
-             Otherwise, remove the stale lock file: `rm {}`",
-            lock_file.display(),
-            lock_file.display()
-        );
+    let profile = browser_server::browser::chrome_data_dir();
+    if stopped_default_server {
+        // The stopped server closes Chrome gracefully. Wait until it releases the profile.
+        browser_server::browser::wait_for_profile_release(
+            &profile,
+            std::time::Duration::from_secs(10),
+        )
+        .await?;
+    } else {
+        // Another browser-server (possibly on a custom --socket path) can still own
+        // the profile. Fail fast with the shared live-lock message.
+        browser_server::browser::profile_lock_state(&profile)?.ensure_available(&profile)?;
     }
 
     match vnc {

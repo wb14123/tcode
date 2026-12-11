@@ -225,14 +225,26 @@ impl BrowserClient {
             }
         };
 
-        match std::process::Command::new(&config.server_exe)
+        match tokio::process::Command::new(&config.server_exe)
             .args(["--socket", socket_path_str, "--idle-timeout", "300"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr_stdio)
             .spawn()
         {
-            Ok(_) => {
+            Ok(mut child) => {
+                // Collect the exit status. A dropped handle would leave a zombie
+                // entry, and no other process in the container reaps it.
+                tokio::spawn(async move {
+                    match child.wait().await {
+                        Ok(status) => {
+                            tracing::debug!("Browser-server exited with {status}");
+                        }
+                        Err(error) => {
+                            tracing::warn!("Failed to wait for the browser-server: {error}");
+                        }
+                    }
+                });
                 for _ in 0..50 {
                     if self.health_check().await {
                         tracing::info!("Browser-server restarted successfully");

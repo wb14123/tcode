@@ -241,7 +241,7 @@ Use this command outside remote mode to open the persistent profile interactivel
 tcode browser
 ```
 
-Do not use the same browser profile concurrently from multiple browser-server or `tcode browser` processes. Chrome profile locks can prevent startup until the other process exits.
+Do not use the same browser profile concurrently from multiple browser-server or `tcode browser` processes. A live lock stops the launch with an error that names the owner PID. tcode removes a stale lock from a process that no longer runs by itself, with a warning.
 
 You can also configure a remote browser-server with `browser_server_url` and `browser_server_token` in `config.toml`; see [Configuration: Browser Server](02-configuration.md#browser-server).
 
@@ -415,6 +415,10 @@ VNC mode reuses the profile at `/home/tcode/.tcode/chrome`. The browser
 profile bind mount keeps the profile after the container stops.
 VNC mode stops the default local browser-server and holds the profile while
 you log in. Avoid `web_search` and `web_fetch` calls during this session.
+The next tool call removes a stale lock from a killed session by itself,
+with a warning. A live Chromium process that uses the profile stops the
+launch with an error that names the owner PID. Never use this profile from
+two browser processes at the same time.
 
 When done, press Ctrl+C in the terminal that runs `podman exec`. Chromium
 closes and saves the profile before VNC stops. Wait for the saved-session
