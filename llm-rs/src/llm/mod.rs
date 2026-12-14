@@ -10,6 +10,10 @@ mod openai_common;
 mod openrouter;
 mod rate_limit;
 mod sse;
+mod token;
+
+#[cfg(test)]
+mod token_tests;
 
 #[cfg(test)]
 mod bedrock_tests;
@@ -33,6 +37,7 @@ pub use bedrock::Bedrock;
 pub use claude::Claude;
 pub use openai::{DEFAULT_IMAGE_MODEL, OpenAI};
 pub use openrouter::OpenRouter;
+pub use token::{GetTokenFn, RenewTokenFn, TokenProvider};
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -57,17 +62,6 @@ use crate::tool::Tool;
 /// newest published Claude Code release; check it with:
 /// `curl -s https://registry.npmjs.org/@anthropic-ai/claude-code/latest | jq -r .version`
 pub const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.280 (external, cli)";
-
-/// Function type for getting an access token. Called before each API request.
-/// For static tokens, returns the same token. For OAuth, may trigger refresh.
-pub type GetTokenFn =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
-
-/// Trait for types that can provide an access token (e.g. OAuth token managers).
-/// Implement this to use [`Claude::with_token_provider`] or [`OpenAI::with_token_provider`].
-pub trait TokenProvider: Send + Sync {
-    fn get_access_token(&self) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
-}
 
 /// Source of the reset moment of a provider rate limit.
 ///

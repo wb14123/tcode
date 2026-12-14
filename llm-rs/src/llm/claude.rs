@@ -17,9 +17,10 @@ use tokio_stream::{Stream, StreamExt};
 
 use super::rate_limit;
 use super::sse;
+use super::token::{RequestError, send_with_token_renewal};
 use super::{
     CLAUDE_CLI_USER_AGENT, ChatOptions, GetTokenFn, LLM, LLMEvent, LLMMessage, ModelInfo,
-    RateLimitResetSource, ReasoningEffort, StopReason, TokenProvider, ToolCall,
+    RateLimitResetSource, ReasoningEffort, RenewTokenFn, StopReason, TokenProvider, ToolCall,
     is_manual_only_model, model_max_output_tokens,
 };
 use crate::tool::Tool;
@@ -32,6 +33,8 @@ use crate::tool::Tool;
 pub struct Claude {
     client: Client,
     get_token: GetTokenFn,
+    /// Renewal callback for a token that the API rejected with HTTP 401.
+    renew_token: Option<RenewTokenFn>,
     base_url: String,
     /// TCP connect timeout for the reqwest client.
     connect_timeout: Option<Duration>,
@@ -63,6 +66,7 @@ impl Claude {
                 let t = token.clone();
                 Box::pin(async move { Ok(t) })
             }),
+            renew_token: None,
             base_url: base_url.into(),
             connect_timeout: Some(Duration::from_secs(30)),
             use_oauth: false,
@@ -91,6 +95,7 @@ impl Claude {
                 .build()
                 .expect("reqwest Client should always build with standard TLS"),
             get_token,
+            renew_token: None,
             base_url: base_url.into(),
             connect_timeout: Some(Duration::from_secs(30)),
             use_oauth: true,
@@ -114,11 +119,22 @@ impl Claude {
     where
         T: TokenProvider + Clone + Send + Sync + 'static,
     {
+        let get_provider = provider.clone();
         let get_token: GetTokenFn = Arc::new(move || {
-            let p = provider.clone();
+            let p = get_provider.clone();
             Box::pin(async move { p.get_access_token().await })
         });
-        Self::with_get_token(get_token, base_url)
+        let renew_token: RenewTokenFn = Arc::new(move |rejected_token| {
+            let p = provider.clone();
+            Box::pin(async move { p.renew_access_token(&rejected_token).await })
+        });
+        Self::with_get_token(get_token, base_url).with_renew_token(renew_token)
+    }
+
+    /// Set a custom renewal callback for an access token rejected with HTTP 401.
+    pub fn with_renew_token(mut self, renew_token: RenewTokenFn) -> Self {
+        self.renew_token = Some(renew_token);
+        self
     }
 
     /// Set the TCP connect timeout for the reqwest HTTP client.
@@ -634,6 +650,7 @@ impl LLM for Claude {
         Box::new(Claude {
             client: self.client.clone(),
             get_token: self.get_token.clone(),
+            renew_token: self.renew_token.clone(),
             base_url: self.base_url.clone(),
             connect_timeout: self.connect_timeout,
             use_oauth: self.use_oauth,
@@ -692,6 +709,7 @@ impl LLM for Claude {
     ) -> Pin<Box<dyn Stream<Item = LLMEvent> + Send>> {
         let client = self.client.clone();
         let get_token = self.get_token.clone();
+        let renew_token = self.renew_token.clone();
         let base_url = self.base_url.clone();
         let use_oauth = self.use_oauth;
         let model = model.to_string();
@@ -786,38 +804,36 @@ impl LLM for Claude {
                 format!("{}/v1/messages", base_url)
             };
 
-            let mut req = client
-                .post(&url)
-                .header("anthropic-version", "2023-06-01")
-                .header("Content-Type", "application/json");
+            let renew_token = if use_oauth { renew_token.as_ref() } else { None };
+            let response = match send_with_token_renewal(renew_token, &access_token, |token| {
+                let mut req = client
+                    .post(&url)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("Content-Type", "application/json");
 
-            if use_oauth {
-                req = req
-                    .header("Authorization", format!("Bearer {}", access_token))
-                    .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14")
-                    .header("User-Agent", CLAUDE_CLI_USER_AGENT)
-                    .header("x-app", "cli")
-                    .header("anthropic-dangerous-direct-browser-access", "true");
-            } else {
-                req = req.header("x-api-key", &access_token);
-            }
+                if use_oauth {
+                    req = req
+                        .header("Authorization", format!("Bearer {}", token))
+                        .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14")
+                        .header("User-Agent", CLAUDE_CLI_USER_AGENT)
+                        .header("x-app", "cli")
+                        .header("anthropic-dangerous-direct-browser-access", "true");
+                } else {
+                    req = req.header("x-api-key", token);
+                }
 
-            let response = match sse::check_response(
-                req.json(&request_body).send().await
-            ).await {
-                Ok(r) => r,
-                Err(error) => {
-                    let http = match &error {
-                        sse::CheckError::Http(http)
-                            if http.status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
-                        {
-                            http
-                        }
-                        _ => {
-                            yield LLMEvent::Error(error.to_string());
-                            return;
-                        }
-                    };
+                req.json(&request_body)
+            })
+            .await
+            {
+                Ok(response) => response,
+                Err(RequestError::Renewal(message)) => {
+                    yield LLMEvent::Error(message);
+                    return;
+                }
+                Err(RequestError::Check(sse::CheckError::Http(http)))
+                    if http.status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
                     let mut reset_at = rate_limit::claude_reset_at(&http.headers);
                     if reset_at.is_none()
                         && let Some(source) = rate_limit_reset_source.as_ref()
@@ -825,12 +841,16 @@ impl LLM for Claude {
                         reset_at = source.reset_at().await;
                     }
                     if reset_at.is_none() {
-                        rate_limit::log_missing_reset("Claude", http);
+                        rate_limit::log_missing_reset("Claude", &http);
                     }
                     yield LLMEvent::RateLimited {
-                        message: rate_limit::error_message(http),
+                        message: rate_limit::error_message(&http),
                         reset_at,
                     };
+                    return;
+                }
+                Err(RequestError::Check(error)) => {
+                    yield LLMEvent::Error(error.to_string());
                     return;
                 }
             };

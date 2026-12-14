@@ -14,17 +14,25 @@ mod rate_limit_source;
 mod rate_limit_tests;
 
 #[cfg(test)]
+mod token_refresh_tests;
+
+#[cfg(test)]
 mod token_storage_tests;
 
 pub use rate_limit_source::rate_limit_reset_source;
 
+use std::ffi::OsString;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockWriteGuard};
 
 /// OAuth providers with file-backed token storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +77,7 @@ fn oauth_token_storage_path_in(
 // ---------------------------------------------------------------------------
 
 /// OAuth token set shared across providers.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OAuthTokens {
     pub access_token: String,
     pub refresh_token: String,
@@ -83,15 +91,120 @@ pub struct OAuthTokens {
 /// Buffer time before expiry to trigger refresh (5 minutes in seconds).
 const REFRESH_BUFFER_SECS: u64 = 300;
 
+/// Cooldown after a failed refresh before another refresh call is allowed.
+const RENEWAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Counter used to build unique temporary token file names within one process.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_usable(tokens: &OAuthTokens, now: u64) -> bool {
+    tokens.expires_at > now
+}
+
+fn path_text(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.to_string(),
+        None => format!("{path:?}"),
+    }
+}
+
 impl OAuthTokens {
     /// Check if the token is expired or will expire within [`REFRESH_BUFFER_SECS`].
     pub fn is_expired_or_expiring(&self) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.expires_at <= now + REFRESH_BUFFER_SECS
+        self.expires_at <= now_secs() + REFRESH_BUFFER_SECS
     }
+}
+
+/// Outcome of a token file read.
+#[derive(Debug)]
+enum DiskTokens {
+    Loaded(OAuthTokens),
+    NotFound,
+    ReadFailed(String),
+    InvalidJson(String),
+}
+
+impl DiskTokens {
+    fn describe(&self, rejected_token: Option<&str>, now: u64) -> String {
+        match self {
+            Self::NotFound => "file not found".to_string(),
+            Self::ReadFailed(detail) => format!("read error: {detail}"),
+            Self::InvalidJson(detail) => format!("invalid JSON: {detail}"),
+            Self::Loaded(tokens) => {
+                let expiry = format!("expires_at {}, current time {now}", tokens.expires_at);
+                let same_as_rejected =
+                    rejected_token.is_some_and(|rejected| tokens.access_token == rejected);
+                match (is_usable(tokens, now), same_as_rejected) {
+                    (true, true) => format!(
+                        "usable token with the same access token as the rejected token, {expiry}"
+                    ),
+                    (true, false) => format!("usable token, {expiry}"),
+                    (false, true) => format!(
+                        "token expired and it is the same access token that the provider rejected, {expiry}"
+                    ),
+                    (false, false) => format!("token expired, {expiry}"),
+                }
+            }
+        }
+    }
+}
+
+fn read_tokens_blocking(path: &Path) -> DiskTokens {
+    match std::fs::read_to_string(path) {
+        Ok(content) => match serde_json::from_str::<OAuthTokens>(&content) {
+            Ok(tokens) => DiskTokens::Loaded(tokens),
+            Err(err) => DiskTokens::InvalidJson(err.to_string()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DiskTokens::NotFound,
+        Err(err) => DiskTokens::ReadFailed(err.to_string()),
+    }
+}
+
+/// Why the token manager renews a token.
+#[derive(Clone, Copy)]
+enum RenewalKind<'a> {
+    Expired,
+    RejectedToken(&'a str),
+}
+
+impl<'a> RenewalKind<'a> {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Expired => "expired token renewal",
+            Self::RejectedToken(_) => "rejected token renewal",
+        }
+    }
+
+    fn rejected_token(self) -> Option<&'a str> {
+        match self {
+            Self::Expired => None,
+            Self::RejectedToken(token) => Some(token),
+        }
+    }
+
+    fn accepts_disk_token(self, disk: &OAuthTokens, memory: &OAuthTokens, now: u64) -> bool {
+        if !is_usable(disk, now) {
+            return false;
+        }
+        match self {
+            Self::Expired => disk.access_token != memory.access_token,
+            Self::RejectedToken(rejected) => disk.access_token != rejected,
+        }
+    }
+}
+
+/// Last failed refresh, shared by all clones of a token manager.
+#[derive(Clone)]
+struct RenewalFailure {
+    at: Instant,
+    cause: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +237,8 @@ pub struct BaseTokenManager<R: TokenRefresher> {
     storage_path: PathBuf,
     client: reqwest::Client,
     refresher: Arc<R>,
+    renewal_failure: Arc<parking_lot::Mutex<Option<RenewalFailure>>>,
+    renewal_failure_cooldown: Duration,
 }
 
 impl<R: TokenRefresher> BaseTokenManager<R> {
@@ -134,7 +249,15 @@ impl<R: TokenRefresher> BaseTokenManager<R> {
             storage_path: path,
             client: reqwest::Client::new(),
             refresher: Arc::new(refresher),
+            renewal_failure: Arc::new(parking_lot::Mutex::new(None)),
+            renewal_failure_cooldown: RENEWAL_FAILURE_COOLDOWN,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_renewal_failure_cooldown(mut self, cooldown: Duration) -> Self {
+        self.renewal_failure_cooldown = cooldown;
+        self
     }
 
     /// Return a reference to the shared HTTP client.
@@ -162,79 +285,328 @@ impl<R: TokenRefresher> BaseTokenManager<R> {
         };
         let path = self.storage_path.clone();
 
-        // Write in a blocking task so we can use std::fs for permission control.
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            // Open with create | write | truncate and mode 0600.
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)
-                .with_context(|| format!("failed to open {}", path.display()))?;
-            file.write_all(content.as_bytes())
-                .with_context(|| format!("failed to write {}", path.display()))?;
-            Ok(())
-        })
-        .await
-        .context("save_tokens task panicked")??;
+        // Write in a blocking task so the async runtime is not blocked by file I/O.
+        tokio::task::spawn_blocking(move || write_tokens_atomic(&path, content.as_bytes()))
+            .await
+            .context("save_tokens task panicked")??;
 
         Ok(())
     }
 
     /// Get a valid access token, refreshing if necessary.
     pub async fn get_access_token(&self) -> Result<String> {
-        let needs_refresh = {
+        {
             let tokens = self.tokens.read().await;
-            tokens.is_expired_or_expiring()
-        };
-
-        if needs_refresh {
-            let mut tokens = self.tokens.write().await;
-            // Double-check after acquiring write lock (another task may have refreshed).
-            if tokens.is_expired_or_expiring() {
-                tracing::info!("Access token expired or expiring, refreshing...");
-                let mut new_tokens = self
-                    .refresher
-                    .refresh(&self.client, &tokens.refresh_token)
-                    .await?;
-                // Preserve account_id from old tokens if the refresher didn't set one.
-                if new_tokens.account_id.is_none() {
-                    new_tokens.account_id = tokens.account_id.clone();
-                }
-                *tokens = new_tokens;
-                // Release lock before saving.
-                drop(tokens);
-                self.save_tokens().await?;
-                tracing::info!("Token refreshed successfully");
+            if !tokens.is_expired_or_expiring() {
+                return Ok(tokens.access_token.clone());
             }
         }
 
-        let tokens = self.tokens.read().await;
-        Ok(tokens.access_token.clone())
+        let guard = self.tokens.write().await;
+        // Double-check after acquiring write lock (another task may have refreshed).
+        if !guard.is_expired_or_expiring() {
+            return Ok(guard.access_token.clone());
+        }
+        self.renew_with_guard(guard, RenewalKind::Expired).await
     }
+
+    /// Renew a token after the provider API rejected `rejected_token`.
+    pub async fn renew_access_token(&self, rejected_token: &str) -> Result<String> {
+        let guard = self.tokens.write().await;
+        if is_usable(&guard, now_secs()) && guard.access_token != rejected_token {
+            return Ok(guard.access_token.clone());
+        }
+        self.renew_with_guard(guard, RenewalKind::RejectedToken(rejected_token))
+            .await
+    }
+
+    fn shared_handle(&self) -> Self {
+        Self {
+            tokens: Arc::clone(&self.tokens),
+            storage_path: self.storage_path.clone(),
+            client: self.client.clone(),
+            refresher: Arc::clone(&self.refresher),
+            renewal_failure: Arc::clone(&self.renewal_failure),
+            renewal_failure_cooldown: self.renewal_failure_cooldown,
+        }
+    }
+
+    async fn read_disk_tokens(&self) -> DiskTokens {
+        let path = self.storage_path.clone();
+        match tokio::task::spawn_blocking(move || read_tokens_blocking(&path)).await {
+            Ok(outcome) => outcome,
+            Err(err) => DiskTokens::ReadFailed(format!("token file read task failed: {err}")),
+        }
+    }
+
+    fn active_renewal_failure(&self) -> Option<RenewalFailure> {
+        let failure = self.renewal_failure.lock();
+        failure
+            .as_ref()
+            .filter(|failure| failure.at.elapsed() < self.renewal_failure_cooldown)
+            .cloned()
+    }
+
+    fn record_renewal_failure(&self, cause: String) {
+        *self.renewal_failure.lock() = Some(RenewalFailure {
+            at: Instant::now(),
+            cause,
+        });
+    }
+
+    fn clear_renewal_failure(&self) {
+        *self.renewal_failure.lock() = None;
+    }
+
+    fn renewal_error(
+        &self,
+        kind: RenewalKind<'_>,
+        cause: &str,
+        disk: &DiskTokens,
+        now: u64,
+    ) -> String {
+        format!(
+            "{} failed: {}. Token file: {}. Disk token: {}. No second refresh was attempted. Another process may be renewing the same token file; retry after that process finishes, or authenticate again if the problem continues.",
+            kind.operation(),
+            cause,
+            path_text(&self.storage_path),
+            disk.describe(kind.rejected_token(), now),
+        )
+    }
+
+    fn apply_disk_token(
+        &self,
+        disk_tokens: &OAuthTokens,
+        memory: &mut OAuthTokens,
+        kind: RenewalKind<'_>,
+        now: u64,
+    ) -> Option<String> {
+        if kind.accepts_disk_token(disk_tokens, memory, now) {
+            let access_token = disk_tokens.access_token.clone();
+            *memory = disk_tokens.clone();
+            self.clear_renewal_failure();
+            tracing::info!(
+                path = ?self.storage_path,
+                operation = kind.operation(),
+                "Adopted a usable token from the token file"
+            );
+            return Some(access_token);
+        }
+        if !is_usable(disk_tokens, now)
+            && *disk_tokens != *memory
+            && disk_tokens.expires_at >= memory.expires_at
+        {
+            *memory = disk_tokens.clone();
+        }
+        None
+    }
+
+    async fn renew_with_guard<'a>(
+        &self,
+        mut guard: RwLockWriteGuard<'a, OAuthTokens>,
+        kind: RenewalKind<'_>,
+    ) -> Result<String> {
+        let disk = self.read_disk_tokens().await;
+        let now = now_secs();
+
+        if let DiskTokens::Loaded(disk_tokens) = &disk
+            && let Some(access_token) = self.apply_disk_token(disk_tokens, &mut guard, kind, now)
+        {
+            return Ok(access_token);
+        }
+
+        if let Some(failure) = self.active_renewal_failure() {
+            let message = self.renewal_error(kind, &failure.cause, &disk, now);
+            tracing::warn!("{message}");
+            return Err(anyhow::anyhow!(message));
+        }
+
+        tracing::info!(operation = kind.operation(), "Refreshing access token...");
+        match self
+            .refresher
+            .refresh(&self.client, &guard.refresh_token)
+            .await
+        {
+            Ok(mut new_tokens) => {
+                // Preserve account_id from the base token if the refresher did not set one.
+                if new_tokens.account_id.is_none() {
+                    new_tokens.account_id = guard.account_id.clone();
+                }
+                let access_token = new_tokens.access_token.clone();
+                *guard = new_tokens;
+                // Release lock before saving.
+                drop(guard);
+                self.save_tokens().await?;
+                self.clear_renewal_failure();
+                tracing::info!("Token refreshed successfully");
+                Ok(access_token)
+            }
+            Err(err) => {
+                let cause = err.to_string();
+                self.record_renewal_failure(cause.clone());
+                let disk_after = self.read_disk_tokens().await;
+                let now_after = now_secs();
+                if let DiskTokens::Loaded(disk_tokens) = &disk_after
+                    && let Some(access_token) =
+                        self.apply_disk_token(disk_tokens, &mut guard, kind, now_after)
+                {
+                    return Ok(access_token);
+                }
+                let message = self.renewal_error(kind, &cause, &disk_after, now_after);
+                tracing::warn!("{message}");
+                Err(anyhow::anyhow!(message))
+            }
+        }
+    }
+}
+
+fn temp_token_path(path: &Path) -> PathBuf {
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = OsString::from(".");
+    match path.file_name() {
+        Some(file_name) => name.push(file_name),
+        None => name.push("tokens.json"),
+    }
+    name.push(format!(".tmp-{pid}-{counter}"));
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+fn open_temp_file(temp_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp_path)
+}
+
+fn create_temp_file(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    for _ in 0..16 {
+        let temp_path = temp_token_path(path);
+        match open_temp_file(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create temporary token file {}",
+                        path_text(&temp_path)
+                    )
+                });
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "failed to create temporary token file for {}",
+        path_text(path)
+    ))
+}
+
+fn write_and_rename(
+    mut file: std::fs::File,
+    temp_path: &Path,
+    target_path: &Path,
+    content: &[u8],
+) -> Result<()> {
+    file.write_all(content).with_context(|| {
+        format!(
+            "failed to write temporary token file {}",
+            path_text(temp_path)
+        )
+    })?;
+    file.sync_all().with_context(|| {
+        format!(
+            "failed to sync temporary token file {}",
+            path_text(temp_path)
+        )
+    })?;
+    drop(file);
+    std::fs::rename(temp_path, target_path).with_context(|| {
+        format!(
+            "failed to replace {} with {}",
+            path_text(target_path),
+            path_text(temp_path)
+        )
+    })?;
+    sync_parent_directory(target_path);
+    Ok(())
+}
+
+fn sync_parent_directory(target_path: &Path) {
+    let Some(parent) = target_path.parent() else {
+        return;
+    };
+    match std::fs::File::open(parent) {
+        Ok(directory) => {
+            if let Err(err) = directory.sync_all() {
+                tracing::warn!(
+                    path = ?parent,
+                    error = %err,
+                    "Failed to sync token directory"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = ?parent,
+                error = %err,
+                "Failed to open token directory for sync"
+            );
+        }
+    }
+}
+
+fn cleanup_temp_file(temp_path: &Path) {
+    match std::fs::remove_file(temp_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                path = ?temp_path,
+                error = %err,
+                "Failed to remove temporary token file"
+            );
+        }
+    }
+}
+
+fn write_tokens_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", path_text(parent)))?;
+    }
+    let (temp_path, file) = create_temp_file(path)?;
+    let result = write_and_rename(file, &temp_path, path, content);
+    if result.is_err() {
+        cleanup_temp_file(&temp_path);
+    }
+    result
 }
 
 impl<R: TokenRefresher> llm_rs::llm::TokenProvider for BaseTokenManager<R> {
     fn get_access_token(
         &self,
-    ) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>> {
-        let tokens = Arc::clone(&self.tokens);
-        let client = self.client.clone();
-        let refresher = Arc::clone(&self.refresher);
-        let storage_path = self.storage_path.clone();
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>> {
+        let manager = self.shared_handle();
         Box::pin(async move {
-            let helper = BaseTokenManager {
-                tokens,
-                storage_path,
-                client,
-                refresher,
-            };
-            BaseTokenManager::get_access_token(&helper)
+            BaseTokenManager::get_access_token(&manager)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn renew_access_token(
+        &self,
+        rejected_token: &str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>> {
+        let manager = self.shared_handle();
+        let rejected_token = rejected_token.to_string();
+        Box::pin(async move {
+            BaseTokenManager::renew_access_token(&manager, &rejected_token)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -344,8 +716,15 @@ impl SharedTokenProvider {
 impl llm_rs::llm::TokenProvider for SharedTokenProvider {
     fn get_access_token(
         &self,
-    ) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>> {
         self.0.get_access_token()
+    }
+
+    fn renew_access_token(
+        &self,
+        rejected_token: &str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>> {
+        self.0.renew_access_token(rejected_token)
     }
 }
 

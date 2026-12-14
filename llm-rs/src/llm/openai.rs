@@ -24,9 +24,10 @@ use tokio_stream::{Stream, StreamExt};
 use super::openai_common::effort_to_str;
 use super::rate_limit;
 use super::sse;
+use super::token::{RequestError, renew_after_unauthorized, send_with_token_renewal};
 use super::{
     ChatOptions, GetTokenFn, LLM, LLMEvent, LLMMessage, ModelInfo, RateLimitResetSource,
-    StopReason, TokenProvider, ToolCall,
+    RenewTokenFn, StopReason, TokenProvider, ToolCall,
 };
 use crate::tool::Tool;
 use crate::tool::normalize_schema;
@@ -221,6 +222,8 @@ pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2";
 pub struct OpenAI {
     client: Client,
     get_token: GetTokenFn,
+    /// Renewal callback for a token that the API rejected with HTTP 401.
+    renew_token: Option<RenewTokenFn>,
     base_url: String,
     /// TCP connect timeout for the reqwest client.
     connect_timeout: Option<Duration>,
@@ -259,6 +262,7 @@ impl OpenAI {
                 let t = token.clone();
                 Box::pin(async move { Ok(t) })
             }),
+            renew_token: None,
             base_url: base_url.into(),
             connect_timeout: Some(Duration::from_secs(30)),
             account_id: None,
@@ -280,6 +284,7 @@ impl OpenAI {
                 .build()
                 .expect("reqwest Client should always build with standard TLS"),
             get_token,
+            renew_token: None,
             base_url: base_url.into(),
             connect_timeout: Some(Duration::from_secs(30)),
             account_id: None,
@@ -300,11 +305,22 @@ impl OpenAI {
     where
         T: TokenProvider + Clone + Send + Sync + 'static,
     {
+        let get_provider = provider.clone();
         let get_token: GetTokenFn = Arc::new(move || {
-            let p = provider.clone();
+            let p = get_provider.clone();
             Box::pin(async move { p.get_access_token().await })
         });
-        Self::with_get_token(get_token, base_url)
+        let renew_token: RenewTokenFn = Arc::new(move |rejected_token| {
+            let p = provider.clone();
+            Box::pin(async move { p.renew_access_token(&rejected_token).await })
+        });
+        Self::with_get_token(get_token, base_url).with_renew_token(renew_token)
+    }
+
+    /// Set a custom renewal callback for an access token rejected with HTTP 401.
+    pub fn with_renew_token(mut self, renew_token: RenewTokenFn) -> Self {
+        self.renew_token = Some(renew_token);
+        self
     }
 
     /// Set the ChatGPT account ID for OAuth requests via the ChatGPT backend proxy.
@@ -611,6 +627,7 @@ impl LLM for OpenAI {
         Box::new(OpenAI {
             client: self.client.clone(),
             get_token: self.get_token.clone(),
+            renew_token: self.renew_token.clone(),
             base_url: self.base_url.clone(),
             connect_timeout: self.connect_timeout,
             account_id: self.account_id.clone(),
@@ -682,6 +699,7 @@ impl LLM for OpenAI {
     ) -> Pin<Box<dyn Future<Output = Result<crate::image::ImageResponse, String>> + Send>> {
         let client = self.client.clone();
         let get_token = self.get_token.clone();
+        let renew_token = self.renew_token.clone();
         let base_url = self.base_url.clone();
         let account_id = self.account_id.clone();
         let model = self.image_model.clone();
@@ -694,29 +712,47 @@ impl LLM for OpenAI {
             };
             let url = format!("{}/images/{}", base_url, endpoint);
 
-            let access_token = get_token().await?;
-            let mut req = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", access_token))
-                .header("Content-Type", "application/json");
-            if let Some(ref id) = account_id {
-                req = req.header("ChatGPT-Account-ID", id.as_str());
-            }
+            let mut access_token = get_token().await?;
+            let mut retried_unauthorized = false;
+            loop {
+                let mut req = client
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {}", access_token))
+                    .header("Content-Type", "application/json");
+                if let Some(ref id) = account_id {
+                    req = req.header("ChatGPT-Account-ID", id.as_str());
+                }
 
-            let response = req
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| format!("image request failed: {e}"))?;
-            let status = response.status();
-            let text = response
-                .text()
-                .await
-                .map_err(|e| format!("failed to read image response: {e}"))?;
-            if !status.is_success() {
-                return Err(format!("image request failed with HTTP {status}: {text}"));
+                let response = req
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .map_err(|e| format!("image request failed: {e}"))?;
+                let status = response.status();
+                let text = response
+                    .text()
+                    .await
+                    .map_err(|e| format!("failed to read image response: {e}"))?;
+                if status.is_success() {
+                    return crate::image::ImageResponse::from_json(&text);
+                }
+
+                let error = format!("image request failed with HTTP {status}: {text}");
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    && !retried_unauthorized
+                    && let Some(renew) = renew_token.as_ref()
+                {
+                    match renew_after_unauthorized(renew, &access_token, &error).await {
+                        Ok(new_token) => {
+                            access_token = new_token;
+                            retried_unauthorized = true;
+                            continue;
+                        }
+                        Err(message) => return Err(message),
+                    }
+                }
+                return Err(error);
             }
-            crate::image::ImageResponse::from_json(&text)
         })
     }
 
@@ -728,6 +764,7 @@ impl LLM for OpenAI {
     ) -> Pin<Box<dyn Stream<Item = LLMEvent> + Send>> {
         let client = self.client.clone();
         let get_token = self.get_token.clone();
+        let renew_token = self.renew_token.clone();
         let base_url = self.base_url.clone();
         let account_id = self.account_id.clone();
         let model = model.to_string();
@@ -792,36 +829,34 @@ impl LLM for OpenAI {
             };
 
             let url = format!("{}/responses", base_url);
-            let mut request = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", access_token))
-                .header("Content-Type", "application/json")
-                // Session affinity headers — tell the proxy to route requests
-                // to the same backend server so the prompt cache is reused.
-                .header("x-session-affinity", cache_key.as_str())
-                .header("session_id", cache_key.as_str());
-            if let Some(ref id) = account_id {
-                request = request.header("ChatGPT-Account-ID", id.as_str());
-            }
-            let response = match sse::check_response(
-                request
-                    .json(&request_body)
-                    .send()
-                    .await
-            ).await {
-                Ok(r) => r,
-                Err(error) => {
-                    let http = match &error {
-                        sse::CheckError::Http(http)
-                            if http.status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
-                        {
-                            http
-                        }
-                        _ => {
-                            yield LLMEvent::Error(error.to_string());
-                            return;
-                        }
-                    };
+            let response = match send_with_token_renewal(
+                renew_token.as_ref(),
+                &access_token,
+                |token| {
+                    let mut request = client
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {}", token))
+                        .header("Content-Type", "application/json")
+                        // Session affinity headers — tell the proxy to route requests
+                        // to the same backend server so the prompt cache is reused.
+                        .header("x-session-affinity", cache_key.as_str())
+                        .header("session_id", cache_key.as_str());
+                    if let Some(ref id) = account_id {
+                        request = request.header("ChatGPT-Account-ID", id.as_str());
+                    }
+                    request.json(&request_body)
+                },
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(RequestError::Renewal(message)) => {
+                    yield LLMEvent::Error(message);
+                    return;
+                }
+                Err(RequestError::Check(sse::CheckError::Http(http)))
+                    if http.status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
                     let mut reset_at = rate_limit::openai_reset_at(&http.headers, &http.body);
                     if reset_at.is_none()
                         && let Some(source) = rate_limit_reset_source.as_ref()
@@ -829,12 +864,16 @@ impl LLM for OpenAI {
                         reset_at = source.reset_at().await;
                     }
                     if reset_at.is_none() {
-                        rate_limit::log_missing_reset("OpenAI", http);
+                        rate_limit::log_missing_reset("OpenAI", &http);
                     }
                     yield LLMEvent::RateLimited {
-                        message: rate_limit::error_message(http),
+                        message: rate_limit::error_message(&http),
                         reset_at,
                     };
+                    return;
+                }
+                Err(RequestError::Check(error)) => {
+                    yield LLMEvent::Error(error.to_string());
                     return;
                 }
             };
