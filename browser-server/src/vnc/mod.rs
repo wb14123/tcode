@@ -11,10 +11,12 @@ use anyhow::{Context, Result, bail};
 use headless_chrome::{Browser, LaunchOptions};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+use nix::sys::wait::WaitStatus;
 use nix::unistd::Pid;
 
-use crate::browser::process_control::{close_chromium_process, request_chromium_close};
+use crate::browser::process_control::{
+    close_chromium_process, request_chromium_close, wait_for_child_no_reap,
+};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -286,10 +288,7 @@ struct HelperProcess {
 
 impl HelperProcess {
     fn leader_status(&self) -> nix::Result<WaitStatus> {
-        waitid(
-            Id::Pid(self.pgid),
-            WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG,
-        )
+        wait_for_child_no_reap(self.pgid)
     }
 
     fn owned_leader_status(&self) -> Result<WaitStatus> {

@@ -6,22 +6,80 @@ use anyhow::{Context, Result, bail};
 use headless_chrome::protocol::cdp;
 use headless_chrome::protocol::cdp::types::Method;
 use nix::errno::Errno;
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+use nix::sys::wait::WaitStatus;
 use nix::unistd::Pid;
 use tungstenite::Message;
 use url::{Host, Url};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Read a child process status without reaping the child.
+///
+/// `nix::sys::wait::waitid` is not exposed on Apple targets, so those call the
+/// libc function directly and decode `siginfo_t` the same way nix does.
+#[cfg(any(
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "haiku",
+    all(target_os = "linux", not(target_env = "uclibc")),
+))]
+pub(crate) fn wait_for_child_no_reap(pid: Pid) -> nix::Result<WaitStatus> {
+    use nix::sys::wait::{Id, WaitPidFlag, waitid};
+
+    waitid(
+        Id::Pid(pid),
+        WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG,
+    )
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn wait_for_child_no_reap(pid: Pid) -> nix::Result<WaitStatus> {
+    use nix::libc;
+    use nix::sys::signal::Signal;
+
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid.as_raw() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if result == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: `waitid` filled `info` for a waitable child.
+    unsafe {
+        let child = info.si_pid();
+        if child == 0 {
+            return Ok(WaitStatus::StillAlive);
+        }
+        if info.si_signo != libc::SIGCHLD {
+            return Err(Errno::EINVAL);
+        }
+        let child = Pid::from_raw(child);
+        let status = info.si_status();
+        match info.si_code {
+            libc::CLD_EXITED => Ok(WaitStatus::Exited(child, status)),
+            libc::CLD_KILLED | libc::CLD_DUMPED => Ok(WaitStatus::Signaled(
+                child,
+                Signal::try_from(status)?,
+                info.si_code == libc::CLD_DUMPED,
+            )),
+            libc::CLD_STOPPED => Ok(WaitStatus::Stopped(child, Signal::try_from(status)?)),
+            libc::CLD_CONTINUED => Ok(WaitStatus::Continued(child)),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+}
+
 pub(crate) fn observe_chromium_exit(pid: Pid) -> Result<bool> {
     if pid.as_raw() <= 0 {
         bail!("Invalid Chromium child process ID: {pid}");
     }
     // Leave the child unreaped so its owner retains the PID until Browser is dropped.
-    match waitid(
-        Id::Pid(pid),
-        WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG,
-    ) {
+    match wait_for_child_no_reap(pid) {
         Ok(WaitStatus::Exited(_, 0)) => Ok(true),
         Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => Ok(false),
         Ok(WaitStatus::Exited(_, status)) => {
