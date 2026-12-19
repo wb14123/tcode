@@ -2924,6 +2924,42 @@ fn web_fetch_budget_note(budget: &WebFetchBudget) -> String {
     }
 }
 
+/// Fail a `subagent`/`continue_subagent` tool call before its SubAgentStart or
+/// SubAgentContinue event. The broadcast end event lets display consumers close
+/// the pending input row created by SubAgentInputStart.
+async fn fail_subagent_tool_call(
+    client: &ConversationClient,
+    loop_tx: &mpsc::Sender<Message>,
+    tool_call_id: &str,
+    tool_name: &str,
+    error: String,
+) -> Result<()> {
+    if let Err(e) = client.notify_msg(Message::ToolMessageEnd {
+        tool_call_id: tool_call_id.to_string(),
+        end_status: MessageEndStatus::Failed,
+        input_tokens: 0,
+        output_tokens: 0,
+    }) {
+        tracing::error!(error = %e, tool_call_id, "failed to broadcast tool failure");
+    }
+    loop_tx
+        .send(Message::ToolOutputChunk {
+            tool_call_id: tool_call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            content: Arc::new(ContentPart::Text(error)),
+        })
+        .await?;
+    loop_tx
+        .send(Message::ToolMessageEnd {
+            tool_call_id: tool_call_id.to_string(),
+            end_status: MessageEndStatus::Failed,
+            input_tokens: 0,
+            output_tokens: 0,
+        })
+        .await?;
+    Ok(())
+}
+
 /// Execute a subagent tool call. Sets up the subagent conversation, sends the task,
 /// and spawns a stream handler to monitor results (including post-cancel recovery).
 async fn execute_subagent(
@@ -2937,20 +2973,7 @@ async fn execute_subagent(
         Ok(p) => p,
         Err(e) => {
             let error = format!("Error: Failed to parse subagent arguments: {}", e);
-            loop_tx
-                .send(Message::ToolOutputChunk {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: Arc::new(ContentPart::Text(error)),
-                })
-                .await?;
-            loop_tx
-                .send(Message::ToolMessageEnd {
-                    tool_call_id: tool_call.id,
-                    end_status: MessageEndStatus::Failed,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                })
+            fail_subagent_tool_call(&env.client, &loop_tx, &tool_call.id, &tool_call.name, error)
                 .await?;
             return Ok(());
         }
@@ -2981,20 +3004,7 @@ async fn execute_subagent(
         Ok(d) => d,
         Err(e) => {
             let error = format!("Error: Failed to create subagent state dir: {}", e);
-            loop_tx
-                .send(Message::ToolOutputChunk {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: Arc::new(ContentPart::Text(error)),
-                })
-                .await?;
-            loop_tx
-                .send(Message::ToolMessageEnd {
-                    tool_call_id: tool_call.id,
-                    end_status: MessageEndStatus::Failed,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                })
+            fail_subagent_tool_call(&env.client, &loop_tx, &tool_call.id, &tool_call.name, error)
                 .await?;
             return Ok(());
         }
@@ -3014,8 +3024,9 @@ async fn execute_subagent(
         subagent_conv_id_pre.clone(),
         budget_path,
     );
-    let (subagent_conv_id, subagent_client) =
-        match env.conversation_manager.new_conversation_with_id(
+    let (subagent_conv_id, subagent_client) = match env
+        .conversation_manager
+        .new_conversation_with_id(
             subagent_conv_id_pre,
             llm,
             &params.model,
@@ -3030,27 +3041,14 @@ async fn execute_subagent(
                 single_turn: true,
             },
         ) {
-            Ok(result) => result,
-            Err(e) => {
-                let error = format!("Error: Failed to create subagent conversation: {}", e);
-                loop_tx
-                    .send(Message::ToolOutputChunk {
-                        tool_call_id: tool_call.id.clone(),
-                        tool_name: tool_call.name.clone(),
-                        content: Arc::new(ContentPart::Text(error)),
-                    })
-                    .await?;
-                loop_tx
-                    .send(Message::ToolMessageEnd {
-                        tool_call_id: tool_call.id,
-                        end_status: MessageEndStatus::Failed,
-                        input_tokens: 0,
-                        output_tokens: 0,
-                    })
-                    .await?;
-                return Ok(());
-            }
-        };
+        Ok(result) => result,
+        Err(e) => {
+            let error = format!("Error: Failed to create subagent conversation: {}", e);
+            fail_subagent_tool_call(&env.client, &loop_tx, &tool_call.id, &tool_call.name, error)
+                .await?;
+            return Ok(());
+        }
+    };
 
     // Register subagent as a child for cascading cancellation
     env.client
@@ -3135,20 +3133,7 @@ async fn execute_continue_subagent(
         Ok(p) => p,
         Err(e) => {
             let error = format!("Error: Failed to parse continue_subagent arguments: {}", e);
-            loop_tx
-                .send(Message::ToolOutputChunk {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: Arc::new(ContentPart::Text(error)),
-                })
-                .await?;
-            loop_tx
-                .send(Message::ToolMessageEnd {
-                    tool_call_id: tool_call.id,
-                    end_status: MessageEndStatus::Failed,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                })
+            fail_subagent_tool_call(&env.client, &loop_tx, &tool_call.id, &tool_call.name, error)
                 .await?;
             return Ok(());
         }
@@ -3164,39 +3149,13 @@ async fn execute_continue_subagent(
                 "Error: Subagent conversation '{}' not found",
                 params.conversation_id
             );
-            loop_tx
-                .send(Message::ToolOutputChunk {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: Arc::new(ContentPart::Text(error)),
-                })
-                .await?;
-            loop_tx
-                .send(Message::ToolMessageEnd {
-                    tool_call_id: tool_call.id,
-                    end_status: MessageEndStatus::Failed,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                })
+            fail_subagent_tool_call(&env.client, &loop_tx, &tool_call.id, &tool_call.name, error)
                 .await?;
             return Ok(());
         }
         Err(e) => {
             let error = format!("Error: Failed to get subagent conversation: {}", e);
-            loop_tx
-                .send(Message::ToolOutputChunk {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    content: Arc::new(ContentPart::Text(error)),
-                })
-                .await?;
-            loop_tx
-                .send(Message::ToolMessageEnd {
-                    tool_call_id: tool_call.id,
-                    end_status: MessageEndStatus::Failed,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                })
+            fail_subagent_tool_call(&env.client, &loop_tx, &tool_call.id, &tool_call.name, error)
                 .await?;
             return Ok(());
         }

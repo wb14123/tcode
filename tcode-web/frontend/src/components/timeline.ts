@@ -625,7 +625,7 @@ class TcodeSubagentRow extends TimelineRowElement {
         onClick: () => this.toggleExpanded(item.id),
         onKeydown: (event: KeyboardEvent) => this.toggleExpandedOnKeydown(event, item.id),
       },
-      action: item.pending
+      action: item.pending || item.conversationId.startsWith('pending:')
         ? nothing
         : renderExpandedRowAction('Open conversation', hrefForRoute(subagentDetailRoute(this.sessionId, item.conversationId))),
       body: renderExpandedSubagentBody(item),

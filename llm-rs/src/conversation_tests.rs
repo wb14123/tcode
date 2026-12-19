@@ -3927,6 +3927,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_continue_subagent_broadcasts_tool_end() -> anyhow::Result<()> {
+        use crate::conversation::Message;
+
+        let dir = TestDir::new("conversation");
+        let msgs = drive_with_tool_call(
+            budget_reading_tool(),
+            "continue_subagent",
+            options(Some(dir.path().to_path_buf())),
+            dir.path(),
+        )
+        .await?;
+
+        let ended = msgs.iter().any(|m| match &m.msg {
+            Message::ToolMessageEnd {
+                tool_call_id,
+                end_status,
+                ..
+            } => tool_call_id == "tc-budget" && *end_status == MessageEndStatus::Failed,
+            _ => false,
+        });
+        assert!(
+            ended,
+            "failed continue_subagent must broadcast ToolMessageEnd"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn conversation_description_drops_budget_note() -> anyhow::Result<()> {
         use crate::conversation::Message;
 

@@ -186,6 +186,72 @@ function validateSubagentInputAggregation() {
   );
 }
 
+function validateFailedSubagentInputResolution() {
+  const builder = new ConversationTimelineBuilder();
+  builder.appendEvents([
+    rawEvent('AssistantMessageStart', {}),
+    rawEvent('SubAgentInputStart', {
+      tool_call_index: 0,
+      tool_call_id: 'tc-1',
+      tool_name: 'continue_subagent',
+      created_at: 1,
+    }),
+    rawEvent('SubAgentInputChunk', {
+      tool_call_index: 0,
+      tool_name: 'continue_subagent',
+      content: '{"conversation_id":"missing"}',
+    }),
+    rawEvent('AssistantMessageEnd', { end_status: 'Succeeded' }),
+  ]);
+  assert(builder.hasActiveWork(), 'pending subagent input marks the conversation active');
+  builder.appendEvent(rawEvent('ToolMessageEnd', { tool_call_id: 'tc-1', end_status: 'Failed' }));
+  assert(!builder.hasActiveWork(), 'ToolMessageEnd clears a pending subagent input');
+  const item = builder.timeline[0];
+  assert(
+    item.kind === 'subagent' && item.pending === false && item.endStatus === 'Failed',
+    'failed pending subagent keeps its input row with Failed status',
+  );
+
+  // A new assistant turn means all previous tools have finished, so any
+  // leftover pending subagent row is finalized instead of staying active.
+  const repeated = new ConversationTimelineBuilder();
+  repeated.appendEvents([
+    rawEvent('AssistantMessageStart', {}),
+    rawEvent('SubAgentInputStart', {
+      tool_call_index: 0,
+      tool_call_id: 'tc-a',
+      tool_name: 'continue_subagent',
+    }),
+    rawEvent('SubAgentInputChunk', { tool_call_index: 0, content: 'msg-a' }),
+    rawEvent('AssistantMessageEnd', { end_status: 'Succeeded' }),
+    rawEvent('AssistantMessageStart', {}),
+    rawEvent('SubAgentInputStart', {
+      tool_call_index: 0,
+      tool_call_id: 'tc-b',
+      tool_name: 'continue_subagent',
+    }),
+    rawEvent('SubAgentInputChunk', { tool_call_index: 0, content: 'msg-b' }),
+    rawEvent('AssistantMessageEnd', { end_status: 'Succeeded' }),
+    rawEvent('AssistantMessageStart', {}),
+    rawEvent('AssistantMessageEnd', { end_status: 'Succeeded' }),
+  ]);
+  const subagents = repeated.timeline.filter((row) => row.kind === 'subagent');
+  assert(subagents.length === 2, `failed follow-ups stay separate rows: ${subagents.length}`);
+  assert(
+    subagents[0].toolCallId === 'tc-a' &&
+      subagents[0].input === 'msg-a' &&
+      subagents[0].endStatus === 'Failed',
+    'first failed follow-up closes at the next assistant start',
+  );
+  assert(
+    subagents[1].toolCallId === 'tc-b' &&
+      subagents[1].input === 'msg-b' &&
+      subagents[1].endStatus === 'Failed',
+    'second failed follow-up closes at the next assistant start',
+  );
+  assert(!repeated.hasActiveWork(), 'no pending subagent survives a new assistant turn');
+}
+
 function validateActiveWorkState() {
   const toolBuilder = new ConversationTimelineBuilder();
   toolBuilder.appendEvent(rawEvent('ToolRequestPermission', { tool_call_id: 'tool-busy' }));
@@ -836,6 +902,7 @@ function validateLiveAssistantRowRateLimitAlert() {
 validateTimelineStore();
 validateWireFormatNormalization();
 validateSubagentInputAggregation();
+validateFailedSubagentInputResolution();
 validateActiveWorkState();
 validateGeneratedMediaState();
 validateSpecialToolArgsPresentation();

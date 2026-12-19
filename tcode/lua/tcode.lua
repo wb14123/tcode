@@ -749,13 +749,13 @@ local function apply(model, event, envelope_id)
 
   elseif variant == 'ToolMessageEnd' then
     merge_diff(diff, collapse_open_thinking(model))
+    local status_map = {
+      Succeeded = 'done', Failed = 'failed', Cancelled = 'cancelled',
+      Timeout = 'failed', UserDenied = 'denied',
+    }
     local el = find_tool_call_by_id(model, data.tool_call_id)
     if el then
       el.output_open = false
-      local status_map = {
-        Succeeded = 'done', Failed = 'failed', Cancelled = 'cancelled',
-        Timeout = 'failed', UserDenied = 'denied',
-      }
       el.status = status_map[data.end_status] or 'done'
       diff.updated_all[#diff.updated_all + 1] = el
       local info = add_element(model, {
@@ -772,8 +772,17 @@ local function apply(model, event, envelope_id)
       })
       diff.added[#diff.added + 1] = info
       model.tail = info
+    else
+      -- A subagent tool call can fail before SubAgentStart/SubAgentContinue
+      -- (for example continue_subagent with an unknown conversation id).
+      -- ToolMessageEnd then closes its pending input element.
+      local pending = find_pending_subagent(model, data.tool_call_id)
+      if pending then
+        pending.input_open = false
+        pending.status = status_map[data.end_status] or 'failed'
+        diff.updated_all[#diff.updated_all + 1] = pending
+      end
     end
-    -- element not found -> no-op
 
   elseif variant == 'ToolRequestPermission' then
     local el = find_tool_call_by_id(model, data.tool_call_id)

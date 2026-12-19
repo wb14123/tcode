@@ -358,6 +358,11 @@ export class ConversationTimelineBuilder {
           break;
         }
         case 'AssistantMessageStart': {
+          // The parent LLM only starts a new turn after every tool call from
+          // the previous turn has finished. A pending subagent left here failed
+          // before SubAgentStart/SubAgentContinue (for example a
+          // continue_subagent call with an unknown conversation id).
+          this.finalizePendingSubagents('Failed');
           const msgId = asNumber(payload.msg_id);
           const id = msgId !== null ? `assistant:${msgId}` : this.store.nextSequenceId('assistant');
           const item = createAssistant(id, msgId);
@@ -481,6 +486,12 @@ export class ConversationTimelineBuilder {
           const toolCallId = asString(payload.tool_call_id);
           if (!toolCallId) {
             this.addItem(createRawItem(this.store, event, variant));
+            break;
+          }
+
+          const pendingSubagentId = this.findPendingSubagentId(toolCallId, null);
+          if (pendingSubagentId) {
+            this.finishPendingSubagent(pendingSubagentId, asString(payload.end_status) ?? 'Failed');
             break;
           }
 
@@ -615,6 +626,9 @@ export class ConversationTimelineBuilder {
           const id = existingId ?? pendingId ?? this.getOrCreateSubagentId(conversationId);
           const pendingSnapshot = pendingId ? this.subagentSnapshot(pendingId) : null;
           if (existingId && pendingId && existingId !== pendingId) {
+            this.updateSubagent(pendingId, (item) => {
+              item.pending = false;
+            });
             this.hideSubagentItem(pendingId);
           } else if (pendingId && !existingId) {
             this.subagents.set(conversationId, pendingId);
@@ -631,10 +645,10 @@ export class ConversationTimelineBuilder {
             item.permissionState = null;
             item.pending = false;
           });
-          this.recordSubagentLookup(id, toolCallId ?? pendingSnapshot?.toolCallId ?? null, toolCallIndex ?? pendingSnapshot?.toolCallIndex ?? null);
           if (pendingId) {
             this.clearPendingSubagent(pendingId);
           }
+          this.recordSubagentLookup(id, toolCallId ?? pendingSnapshot?.toolCallId ?? null, toolCallIndex ?? pendingSnapshot?.toolCallIndex ?? null);
           break;
         }
         case 'SubAgentTurnEnd':
@@ -1022,6 +1036,21 @@ export class ConversationTimelineBuilder {
     this.visibleSet.delete(id);
   }
 
+  private finishPendingSubagent(id: string, endStatus: string): void {
+    this.updateSubagent(id, (item) => {
+      item.pending = false;
+      item.endStatus = endStatus;
+      item.permissionState = null;
+    });
+    this.clearPendingSubagent(id);
+  }
+
+  private finalizePendingSubagents(endStatus: string): void {
+    for (const id of new Set(this.pendingSubagentIdByKey.values())) {
+      this.finishPendingSubagent(id, endStatus);
+    }
+  }
+
   private clearPendingSubagent(id: string): void {
     const keysToDelete: string[] = [];
     for (const [key, pendingId] of this.pendingSubagentIdByKey) {
@@ -1039,6 +1068,16 @@ export class ConversationTimelineBuilder {
       }
       if (this.orphanPendingSubagentKey === key) {
         this.orphanPendingSubagentKey = null;
+      }
+    }
+    for (const [toolCallId, lookupId] of this.subagentIdByToolCall) {
+      if (lookupId === id) {
+        this.subagentIdByToolCall.delete(toolCallId);
+      }
+    }
+    for (const [toolCallIndex, lookupId] of this.subagentIdByToolIndex) {
+      if (lookupId === id) {
+        this.subagentIdByToolIndex.delete(toolCallIndex);
       }
     }
   }
