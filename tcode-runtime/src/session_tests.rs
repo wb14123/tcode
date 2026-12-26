@@ -8,7 +8,7 @@ use llm_rs::conversation::ConversationSummary;
 
 use crate::protocol::RuntimeOwnerKind;
 use crate::session::{
-    LiveLinkCleanup, MAX_SESSION_NAME_CHARS, SessionMeta, SessionMode, clone_session_name,
+    LiveLinkCleanup, MAX_SESSION_NAME_CHARS, Session, SessionMeta, SessionMode, clone_session_name,
     ensure_session_mode_initialized, is_valid_session_id, read_session_meta, read_session_mode,
     record_session_cwd_if_missing, register_live_link_at, session_meta_from_summary,
     set_session_name, should_register_live_link, unregister_live_link_at,
@@ -1006,5 +1006,16 @@ fn clone_session_name_keeps_multibyte_characters_whole() {
     assert_eq!(
         clone,
         format!("{}-clone", "漢".repeat(MAX_SESSION_NAME_CHARS - 6))
+    );
+}
+
+#[test]
+fn token_limit_file_lives_in_the_session_directory() {
+    let dir = TestDir::new("session_paths");
+    let session = Session::with_dir(dir.path().to_path_buf());
+
+    assert_eq!(
+        session.token_limit_file(),
+        dir.path().join("token_limit.txt")
     );
 }

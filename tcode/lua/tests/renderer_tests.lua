@@ -147,6 +147,28 @@ test('added: rate_limited renders one chrome row + reason rows, all TCodeTokens'
   check(vim.bo[b].modifiable == false, 'buffer non-modifiable')
 end)
 
+test('added: token-limit wait renders one chrome row with the limit and the usage', function()
+  local m = T.reset_model()
+  local b = new_buf()
+  seed(b, { '' })
+  local ts = os.date('%Y-%m-%d %H:%M', 1700000000)
+  apply_render(m, b, { LLMRateLimited = {
+    reason = 'token usage 85% is at or above the limit 80%',
+    reset_at_epoch_secs = 1700000000, wait_secs = 7980,
+    kind = 'token_limit', limit_percent = 80, usage_percent = 85,
+  } })
+  local el = m.elements[1]
+  local l = lines_of(b)
+  check(l[1] == '► [Token limit 80% reached (usage 85%); retrying at ' .. ts .. ' (in 2h 13m)]',
+    'token limit chrome row')
+  check(#l == 1, 'no reason row for a token limit wait')
+  local hl = hl_rows(b, 'TCodeTokens')
+  check(hl[0], 'token limit row highlighted TCodeTokens')
+  local r = row_of(m, el)
+  check(r.start_row == 0 and r.height == 1, 'row map: token limit wait at [0, 1)')
+  check(vim.bo[b].modifiable == false, 'buffer non-modifiable')
+end)
+
 test('rate_limited: attached wait rows render above content streamed afterwards', function()
   -- The wait rows are attached to the assistant message: they land INSIDE its
   -- region at their arrival position, so the text the retried request streams
@@ -175,6 +197,35 @@ test('rate_limited: attached wait rows render above content streamed afterwards'
     'am region grew to label + wait rows + reply')
   local hl = hl_rows(b, 'TCodeTokens')
   check(hl[3] and hl[4], 'attached chrome and reason rows highlighted TCodeTokens')
+  check(vim.bo[b].modifiable == false, 'buffer non-modifiable')
+end)
+
+test('rate_limited: consecutive wait rows keep their order above streamed content', function()
+  local m = T.reset_model()
+  local b = new_buf()
+  seed(b, { '' })
+  local ts = os.date('%Y-%m-%d %H:%M', 1700000000)
+  apply_render(m, b, { UserMessage = { content = 'turn one' } })
+  apply_render(m, b, { AssistantMessageStart = {} })
+  apply_render(m, b, { LLMRateLimited = {
+    reason = 'token usage 85% is at or above the limit 80%',
+    reset_at_epoch_secs = 1700000000, wait_secs = 7980,
+    kind = 'token_limit', limit_percent = 80, usage_percent = 85,
+  } })
+  apply_render(m, b, { LLMRateLimitResumed = {} })
+  apply_render(m, b, { LLMRateLimited = {
+    reason = 'token usage 95% is at or above the limit 90%',
+    reset_at_epoch_secs = 1700000000, wait_secs = 7980,
+    kind = 'token_limit', limit_percent = 90, usage_percent = 95,
+  } })
+  apply_render(m, b, { LLMRateLimitResumed = {} })
+  apply_render(m, b, { AssistantMessageChunk = { content = 'reply' } })
+  local l = lines_of(b)
+  check(l[4] == '► [Token limit 80% reached (usage 85%); retrying at ' .. ts .. ' (in 2h 13m)]',
+    'first wait row inside the am region, got ' .. tostring(l[4]))
+  check(l[5] == '► [Token limit 90% reached (usage 95%); retrying at ' .. ts .. ' (in 2h 13m)]',
+    'second wait row below the first, got ' .. tostring(l[5]))
+  check(l[6] == 'reply' and #l == 6, 'content streams below both wait rows')
   check(vim.bo[b].modifiable == false, 'buffer non-modifiable')
 end)
 

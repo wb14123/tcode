@@ -379,3 +379,95 @@ fn heartbeat_response_treats_unexpected_messages_as_errors() {
         "unexpected error: {error:#}"
     );
 }
+
+#[test]
+fn set_token_limit_parses_valid_percentages() -> anyhow::Result<()> {
+    for percent in [1u8, 80, 100] {
+        let cli = crate::Cli::try_parse_from([
+            "tcode",
+            "--session=abc123xy",
+            "set-token-limit",
+            &percent.to_string(),
+        ])?;
+        let Some(crate::Commands::SetTokenLimit {
+            percent: parsed,
+            clear,
+        }) = cli.command
+        else {
+            anyhow::bail!("expected set-token-limit command");
+        };
+        assert_eq!(parsed, Some(percent));
+        assert!(!clear);
+        assert_eq!(cli.session.as_deref(), Some("abc123xy"));
+    }
+    Ok(())
+}
+
+#[test]
+fn set_token_limit_parses_clear() -> anyhow::Result<()> {
+    let cli =
+        crate::Cli::try_parse_from(["tcode", "--session=abc123xy", "set-token-limit", "--clear"])?;
+    let Some(crate::Commands::SetTokenLimit { percent, clear }) = cli.command else {
+        anyhow::bail!("expected set-token-limit command");
+    };
+    assert_eq!(percent, None);
+    assert!(clear);
+    Ok(())
+}
+
+#[test]
+fn set_token_limit_rejects_invalid_values() {
+    for args in [
+        vec!["tcode", "set-token-limit", "0"],
+        vec!["tcode", "set-token-limit", "101"],
+        vec!["tcode", "set-token-limit", "255"],
+        vec!["tcode", "set-token-limit", "256"],
+        vec!["tcode", "set-token-limit", "abc"],
+        vec!["tcode", "set-token-limit", "80%"],
+        vec!["tcode", "set-token-limit", ""],
+        vec!["tcode", "set-token-limit", "--", "-1"],
+    ] {
+        let result = crate::Cli::try_parse_from(&args);
+        let Err(error) = result else {
+            panic!("args {args:?} must fail");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("token limit must be an integer from 1 to 100"),
+            "unexpected error for {args:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn set_token_limit_requires_a_value_or_clear() {
+    let result = crate::Cli::try_parse_from(["tcode", "set-token-limit"]);
+    let Err(error) = result else {
+        panic!("a missing value without --clear must fail");
+    };
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
+fn set_token_limit_rejects_a_value_with_clear() {
+    let result = crate::Cli::try_parse_from(["tcode", "set-token-limit", "80", "--clear"]);
+    let Err(error) = result else {
+        panic!("a value with --clear must fail");
+    };
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
+fn token_limit_session_accepts_a_root_id_and_rejects_a_subagent_id() {
+    crate::ensure_token_limit_session("abc123xy").expect("a root session id must be accepted");
+    let error = crate::ensure_token_limit_session("abc123xy/subagent-conv")
+        .expect_err("a subagent session id must be rejected");
+    assert_eq!(
+        error.to_string(),
+        "only root sessions can set a token limit"
+    );
+}

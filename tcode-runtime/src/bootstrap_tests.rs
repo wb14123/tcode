@@ -8,8 +8,10 @@ use tokio::net::UnixListener;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use crate::bootstrap::{
-    RuntimeMonitorAction, RuntimeProbeStatus, probe_runtime_status, runtime_monitor_action,
+    RuntimeMonitorAction, RuntimeProbeStatus, create_llm, probe_runtime_status,
+    runtime_monitor_action,
 };
+use crate::config::TcodeConfig;
 use crate::protocol::{
     ClientMessage, DEFAULT_LEASE_TIMEOUT_SECONDS, RuntimeOwnerKind, ServerMessage,
     SessionRuntimeInfo,
@@ -150,4 +152,21 @@ fn runtime_monitor_stops_for_missing_listener() {
         ),
         RuntimeMonitorAction::Stop
     );
+}
+
+/// A provider without a subscription usage source has no session usage cache
+/// and no token limit handle.
+#[tokio::test]
+async fn create_llm_returns_no_token_limit_for_an_api_key_provider() -> Result<()> {
+    let config = TcodeConfig {
+        provider: Some("claude".to_string()),
+        api_key: Some("test-key".to_string()),
+        ..TcodeConfig::default()
+    };
+
+    let (_llm, _model, session_usage, token_limit) = create_llm(&config, None).await?;
+
+    assert!(session_usage.is_none());
+    assert!(token_limit.is_none());
+    Ok(())
 }

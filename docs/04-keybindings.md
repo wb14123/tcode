@@ -18,10 +18,11 @@ The display view shows the conversation output (assistant messages, tool calls, 
 | `Ctrl-c` | Anywhere | Cancel the entire conversation (with confirmation popup) |
 | `Ctrl-p` | Anywhere | Open pending tool approvals one by one |
 | `gb` | User message | Branch the conversation at that user message (clone history up to it into a new session in a new tmux tab, in the source session's working directory) |
+| `gl` | Anywhere | Set the token usage limit (opens a one-line input with the current limit; an empty input or `0` clears the limit) |
 | `gn` | Anywhere | Name the session (opens a one-line input with the current name; an empty input removes the name) |
 | `q` | Anywhere | Quit |
 
-Context is determined by cursor position using extmarks. `Ctrl-k` checks for a subagent under the cursor first, then falls back to a tool call. A `[Ctrl-k to cancel]` hint is shown on tool and subagent labels while they are running and removed when they finish. `Ctrl-c` reads the root conversation ID and cancels it, cascading to all running tools and child subagents. `Ctrl-p` loops through pending tool approvals via tmux popups. `gb` is available only in the main display (not subagent displays) and only on user-message rows; elsewhere it reports "not on a user message". Branches are fully independent sessions opened with the same config profile as the source display, in the source session's working directory; branching from another directory is rejected. `gn` runs in the main display and the edit view only (not in subagent views); it saves the name in the session, and the current tmux tab takes the same name.
+Context is determined by cursor position using extmarks. `Ctrl-k` checks for a subagent under the cursor first, then falls back to a tool call. A `[Ctrl-k to cancel]` hint is shown on tool and subagent labels while they are running and removed when they finish. `Ctrl-c` reads the root conversation ID and cancels it, cascading to all running tools and child subagents. `Ctrl-p` loops through pending tool approvals via tmux popups. `gb` is available only in the main display (not subagent displays) and only on user-message rows; elsewhere it reports "not on a user message". Branches are fully independent sessions opened with the same config profile as the source display, in the source session's working directory; branching from another directory is rejected. `gn` runs in the main display and the edit view only (not in subagent views); it saves the name in the session, and the current tmux tab takes the same name. `gl` runs in the main display and the edit view only (not in subagent views); it opens a one-line input titled `Token usage limit (1-100; empty clears)` with the current limit for `claude-oauth` and `open-ai-oauth` sessions, `Enter` saves and `Esc` cancels, an empty input or `0` clears the limit, and the setting is for the session only (lost when the server stops).
 
 ## Edit View
 
@@ -33,6 +34,7 @@ The edit view is the input area where the user composes messages to send.
 | `Ctrl-s` | Normal | Send message |
 | `Ctrl-j` | Insert | Insert newline at cursor |
 | `Ctrl-p` | Normal/Insert | Open pending tool approvals one by one |
+| `gl` | Normal | Set the token usage limit (opens a one-line input with the current limit; an empty input or `0` clears the limit) |
 | `gn` | Normal | Name the session (opens a one-line input with the current name; an empty input removes the name) |
 | `Tab` | Insert | Expand `/skill`, show completion popup, or insert tab |
 

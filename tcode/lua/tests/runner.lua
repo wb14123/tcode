@@ -45,13 +45,19 @@ M.__test = {
     return select(1, element_at_row(model, buf, row))
   end,
   element_at_row_full = element_at_row,
-  -- Keymap handler bodies (what the `o` / `<C-k>` / `gb` / `gn` keymaps invoke).
+  -- Keymap handler bodies (what the `o` / `<C-k>` / `gb` / `gn` / `gl` keymaps
+  -- invoke).
   keymap_o = keymap_o,
   keymap_ck = keymap_ck,
   keymap_gb = keymap_gb,
   keymap_gn = keymap_gn,
+  keymap_gl = keymap_gl,
   -- Session name helper: the stored name read for the `gn` popup prefill.
   session_meta_name = session_meta_name,
+  -- Token limit helper: the stored limit read for the `gl` popup prefill.
+  session_token_limit = session_token_limit,
+  -- Status line helper: composes the usage text with the token limit.
+  usage_with_limit = usage_with_limit,
   -- Edit-window insert-mode handlers (the `/` and `<Tab>` keymaps).
   keymap_slash = keymap_slash,
   keymap_tab = keymap_tab,

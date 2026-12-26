@@ -501,6 +501,18 @@ local function collapse_open_thinking(model)
   return diff
 end
 
+-- The open assistant message that a new attached block belongs to: the tail
+-- itself, or the assistant message of an attached tail block (a thinking block
+-- or a wait row). Blocks that follow each other stay in the same message
+-- region.
+local function open_assistant_message(model)
+  local tail = model.tail
+  if not tail then return nil end
+  if tail.type == 'assistant_message' then return tail end
+  if tail.attach_to then return model.by_id[tail.attach_to] end
+  return nil
+end
+
 -- Reducer operation: close every open element (an expanded thinking tail,
 -- open args/input fences), producing updated_all per element. No production
 -- caller; kept as a test-facing reducer op.
@@ -579,16 +591,17 @@ local function apply(model, event, envelope_id)
       end
     else
       -- New run: collapse any expanded thinking first, then open a fresh
-      -- expanded block. A run that starts while the model tail is an
+      -- expanded block. A run that starts while the model tail belongs to an
       -- assistant_message is ATTACHED to that am: the renderer places its
       -- rows INSIDE the am's region at the arrival position, so the display
       -- order matches the wire order (thinking before response).
       merge_diff(diff, collapse_open_thinking(model))
+      local am = open_assistant_message(model)
       local el = add_element(model, {
         type = 'thinking_block',
         content = chunk,
         state = 'expanded',
-        attach_to = tail and tail.type == 'assistant_message' and tail.id or nil,
+        attach_to = am and am.id or nil,
       })
       diff.added[#diff.added + 1] = el
       model.tail = el
@@ -1000,13 +1013,19 @@ local function apply(model, event, envelope_id)
     -- The retried request streams into the same am, so attach the wait rows
     -- to it: they render INSIDE the am's region at the arrival position —
     -- above the content that arrives later (same rule as a thinking block).
-    local tail = model.tail
+    -- Consecutive wait rows attach to the same am.
+    local am = open_assistant_message(model)
     local el = add_element(model, {
       type = 'rate_limited',
       reason = data.reason or '',
       reset_at_epoch_secs = data.reset_at_epoch_secs or 0,
       wait_secs = data.wait_secs or 0,
-      attach_to = tail and tail.type == 'assistant_message' and tail.id or nil,
+      -- A token-limit wait carries the trigger values; the provider wait
+      -- sends no kind and no percentages.
+      kind = data.kind,
+      limit_percent = data.limit_percent,
+      usage_percent = data.usage_percent,
+      attach_to = am and am.id or nil,
     })
     diff.added[#diff.added + 1] = el
     model.tail = el
@@ -1096,9 +1115,12 @@ end
 -- keymaps run, so a test can drive the same bodies.
 -- @param prefill: initial text (nil for an empty line)
 -- @param on_submit: callback with the trimmed text
--- @param opts: (optional) { return_insert = true } starts insert mode after the close
+-- @param opts: (optional) { return_insert = true } starts insert mode after
+--   the close; { title = 'text' } sets the popup title ('Session name' by
+--   default)
 local function input_popup(prefill, on_submit, opts)
   opts = opts or {}
+  local title = opts.title or 'Session name'
   -- Remember the window and buffer we came from so we can restore after the popup
   local parent_win = vim.api.nvim_get_current_win()
   local parent_buf = vim.api.nvim_get_current_buf()
@@ -1107,7 +1129,11 @@ local function input_popup(prefill, on_submit, opts)
   local popup_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[popup_buf].modifiable = true
   vim.api.nvim_buf_set_lines(popup_buf, 0, -1, false, { text })
-  local width = math.min(70, math.max(44, vim.fn.strdisplaywidth(text) + 4))
+  local title_row = ' ' .. title .. ' '
+  local hint_row = ' Enter save  Esc cancel '
+  -- The width holds the input text and the title row with the key hint.
+  local chrome_width = vim.fn.strdisplaywidth(title_row) + vim.fn.strdisplaywidth(hint_row)
+  local width = math.min(70, math.max(44, vim.fn.strdisplaywidth(text) + 4, chrome_width))
   local popup_win = vim.api.nvim_open_win(popup_buf, true, {
     relative = 'cursor',
     row = 1,
@@ -1117,8 +1143,8 @@ local function input_popup(prefill, on_submit, opts)
     style = 'minimal',
     border = 'rounded',
     title = {
-      { ' Session name ', 'TCodePopupTitle' },
-      { ' Enter save  Esc cancel ', 'TCodePopupHint' },
+      { title_row, 'TCodePopupTitle' },
+      { hint_row, 'TCodePopupHint' },
     },
     title_pos = 'center',
     noautocmd = true,
@@ -1777,6 +1803,16 @@ local function element_layout(el, ctx)
     for i = 2, #reason_lines do out[#out + 1] = c_row(reason_lines[i]) end
     return out
   elseif el.type == 'rate_limited' then
+    -- A token-limit wait names the limit and the usage that reached it. The
+    -- reason text belongs to the provider wait, so it is not shown here. A
+    -- token-limit element without both values falls back to the provider rows.
+    if el.kind == 'token_limit' and el.limit_percent and el.usage_percent then
+      local label = string.format('► [Token limit %d%% reached (usage %d%%); retrying at %s (in %s)]',
+        el.limit_percent, el.usage_percent,
+        os.date('%Y-%m-%d %H:%M', el.reset_at_epoch_secs or 0),
+        format_wait_duration(el.wait_secs))
+      return { chrome_row({ { label, 'TCodeTokens' } }) }
+    end
     -- Same split as the retry block: the provider reason may be a multi-line
     -- error body, so only the first line joins the chrome row and the rest
     -- follow as content rows.
@@ -2645,19 +2681,35 @@ local function create_jsonl_reader(filepath, buf, ns, on_event)
   return check
 end
 
--- Watch a status file and call on_status(content) when it changes
-local function create_status_watcher(filepath, on_status)
+-- Watch a status file and call on_status(content) when it changes.
+-- An empty file is skipped unless opts.allow_empty is set: a status text is
+-- always non-empty, but a limit file is empty when no limit is set.
+local function create_status_watcher(filepath, on_status, opts)
+  local allow_empty = opts and opts.allow_empty
   return watch_file(filepath, function()
     local file = io.open(filepath, 'r')
     if not file then return end
     local status = file:read('*all')
     file:close()
-    if status and status ~= '' then
+    if status and (status ~= '' or allow_empty) then
       vim.schedule(function()
         on_status(status)
       end)
     end
   end)
+end
+
+-- Append the session token limit to the usage text, beside the percentage:
+-- "10% used, resets in 2h 13m" with limit "80" becomes
+-- "10%/80% used, resets in 2h 13m". The OpenAI rate-limited prefix stays in
+-- place. A missing usage text or a missing limit leaves the text unchanged.
+local function usage_with_limit(usage, limit)
+  if not usage or usage == '' or not limit or limit == '' then
+    return usage or ''
+  end
+  local prefix, pct, rest = usage:match('^(.-)(%d+)%% used(.*)$')
+  if not prefix then return usage end
+  return prefix .. pct .. '%/' .. limit .. '% used' .. rest
 end
 
 -- Last message from open_pending_approvals, for re-echo after startinsert
@@ -2818,25 +2870,28 @@ local function session_meta_name(session_dir)
   return data.name
 end
 
+-- Run a tcode CLI command through the shell and show its output. The output
+-- is captured with `2>&1` because vim.fn.system reads stdout only and the CLI
+-- writes errors to stderr. A non-zero exit code marks the output as an error.
+local function run_tcode_command(cmd)
+  local out = vim.trim(vim.fn.system(cmd .. ' 2>&1'))
+  if out == '' then return end
+  local level = vim.v.shell_error ~= 0 and vim.log.levels.ERROR or vim.log.levels.INFO
+  vim.notify(out, level, { title = 'TCode' })
+end
+
 -- Save the session name through the `tcode set-name` CLI command.
 -- An empty text clears the name. The submit path trims, so spaces only also
 -- clears. The `--` separator stops the parser from reading a name that starts
--- with `-` as a flag. `2>&1` is needed because the CLI writes errors to stderr
--- and vim.fn.system captures stdout only.
+-- with `-` as a flag.
 local function submit_session_name(text)
   local name = vim.trim(single_line(text or ''))
-  local cmd
   if name == '' then
-    cmd = string.format('%s --session=%s set-name --clear 2>&1',
-      shquote(M.exe_path), shquote(M.session_id))
+    run_tcode_command(string.format('%s --session=%s set-name --clear',
+      shquote(M.exe_path), shquote(M.session_id)))
   else
-    cmd = string.format('%s --session=%s set-name -- %s 2>&1',
-      shquote(M.exe_path), shquote(M.session_id), shquote(name))
-  end
-  local out = vim.trim(vim.fn.system(cmd))
-  if out ~= '' then
-    local level = vim.v.shell_error ~= 0 and vim.log.levels.ERROR or vim.log.levels.INFO
-    vim.notify(out, level, { title = 'TCode' })
+    run_tcode_command(string.format('%s --session=%s set-name -- %s',
+      shquote(M.exe_path), shquote(M.session_id), shquote(name)))
   end
 end
 
@@ -2852,6 +2907,58 @@ local function keymap_gn(session_dir, return_insert)
     { return_insert = return_insert })
 end
 
+-- The limit in a token_limit file text: an integer from 1 to 100, or nil for
+-- an empty text or a value outside the range.
+local function parse_token_limit(content)
+  local value = vim.trim(content or '')
+  if not value:match('^%d+$') then return nil end
+  local percent = tonumber(value)
+  if not percent or percent < 1 or percent > 100 then return nil end
+  return tostring(percent)
+end
+
+-- Read the session token usage limit from <session_dir>/token_limit.txt.
+-- A missing file, a read error, and a content that is not a limit all return
+-- nil, silently: the limit is only a popup prefill, so it must never fail the
+-- keybinding.
+local function session_token_limit(session_dir)
+  if not session_dir or session_dir == '' then return nil end
+  local file = io.open(session_dir .. '/token_limit.txt', 'r')
+  if not file then return nil end
+  local content = file:read('*a')
+  file:close()
+  return parse_token_limit(content)
+end
+
+-- Save the session token usage limit through the `tcode set-token-limit` CLI
+-- command. An empty text or `0` clears the limit. The submit path trims, so
+-- spaces only also clears. The `--` separator stops the parser from reading a
+-- value as a flag. The command needs no profile flag because it only sends the
+-- socket message.
+local function submit_token_limit(text)
+  local value = vim.trim(single_line(text or ''))
+  if value == '' or value == '0' then
+    run_tcode_command(string.format('%s --session=%s set-token-limit --clear',
+      shquote(M.exe_path), shquote(M.session_id)))
+  else
+    run_tcode_command(string.format('%s --session=%s set-token-limit -- %s',
+      shquote(M.exe_path), shquote(M.session_id), shquote(value)))
+  end
+end
+
+-- `gl`: set or clear the session token usage limit. The input opens with the
+-- stored limit. The popup title names the accepted range and the clear rule.
+-- @param session_dir: directory that holds token_limit.txt (nil for no prefill)
+-- @param return_insert: true in the edit view, which returns to insert mode
+local function keymap_gl(session_dir, return_insert)
+  if not M.exe_path or not M.session_id then
+    vim.notify('Session info not available', vim.log.levels.ERROR)
+    return nil
+  end
+  return input_popup(session_token_limit(session_dir), submit_token_limit,
+    { return_insert = return_insert, title = 'Token usage limit (1-100; empty clears)' })
+end
+
 -- Setup display window for viewing conversation
 -- @param display_file: Path to file where display content is written (JSONL)
 -- @param status_file: Path to file where status messages are written
@@ -2861,12 +2968,15 @@ end
 -- @param exe_path: Path to tcode executable
 -- @param parser_path: Path to libtree_sitter_tcode.so/.dylib (optional, for treesitter isolation)
 -- @param runtime_dir: Root directory containing queries/tcode/*.scm (optional, prepended to runtimepath)
-function M.setup_display(display_file, status_file, usage_file, token_usage_file, session_id, exe_path, parser_path, runtime_dir, effort_file, is_subagent, profile)
+-- @param effort_file: Path to file where the reasoning effort is written
+-- @param token_limit_file: Path to file where the token usage limit is written
+function M.setup_display(display_file, status_file, usage_file, token_usage_file, session_id, exe_path, parser_path, runtime_dir, effort_file, token_limit_file, is_subagent, profile)
   M.display_file = display_file or '/tmp/tcode-display.jsonl'
   M.status_file = status_file or '/tmp/tcode-status.txt'
   M.usage_file = usage_file
   M.token_usage_file = token_usage_file
   M.effort_file = effort_file
+  M.token_limit_file = token_limit_file
   M.session_id = session_id
   M.exe_path = exe_path
   M.profile = profile
@@ -2876,11 +2986,13 @@ function M.setup_display(display_file, status_file, usage_file, token_usage_file
   vim.g.tcode_token_usage = ''
   vim.g.tcode_combined_usage = ''
   vim.g.tcode_effort = ''
+  vim.g.tcode_usage_limit = ''
 
   local function update_combined_usage()
     local parts = {}
     if vim.g.tcode_token_usage ~= '' then table.insert(parts, vim.g.tcode_token_usage) end
-    if vim.g.tcode_usage ~= '' then table.insert(parts, vim.g.tcode_usage) end
+    local usage = usage_with_limit(vim.g.tcode_usage, vim.g.tcode_usage_limit)
+    if usage ~= '' then table.insert(parts, usage) end
     vim.g.tcode_combined_usage = table.concat(parts, ' │ ')
   end
 
@@ -3000,6 +3112,17 @@ function M.setup_display(display_file, status_file, usage_file, token_usage_file
     end)
   end
 
+  -- Watch the token usage limit file. The limit is composed into the usage
+  -- text instead of being part of the file, so a clear (empty file) must
+  -- reach the watcher callback too. Only a valid limit is shown.
+  if M.token_limit_file then
+    M.token_limit_watcher = create_status_watcher(M.token_limit_file, function(limit)
+      vim.g.tcode_usage_limit = parse_token_limit(limit) or ''
+      update_combined_usage()
+      vim.cmd('redrawstatus')
+    end, { allow_empty = true })
+  end
+
   -- Clean up watchers when buffer is deleted or wiped
   vim.api.nvim_create_autocmd({'BufDelete', 'BufWipeout'}, {
     buffer = buf,
@@ -3009,6 +3132,7 @@ function M.setup_display(display_file, status_file, usage_file, token_usage_file
       if M.usage_watcher then M.usage_watcher.stop(); M.usage_watcher = nil end
       if M.token_usage_watcher then M.token_usage_watcher.stop(); M.token_usage_watcher = nil end
       if M.effort_watcher then M.effort_watcher.stop(); M.effort_watcher = nil end
+      if M.token_limit_watcher then M.token_limit_watcher.stop(); M.token_limit_watcher = nil end
     end,
   })
 
@@ -3082,6 +3206,11 @@ function M.setup_display(display_file, status_file, usage_file, token_usage_file
     vim.keymap.set('n', 'gn', function()
       keymap_gn(vim.fn.fnamemodify(M.display_file, ':h'), false)
     end, { buffer = true, silent = true, desc = 'Name session' })
+
+    -- Set or clear the token usage limit (gl) - see keymap_gl.
+    vim.keymap.set('n', 'gl', function()
+      keymap_gl(vim.fn.fnamemodify(M.display_file, ':h'), false)
+    end, { buffer = true, silent = true, desc = 'Set token usage limit' })
   end
 end
 
@@ -3407,6 +3536,12 @@ function M.setup_edit(msg_file, is_subagent, session_id, exe_path)
     vim.keymap.set('n', 'gn', function()
       keymap_gn(vim.fn.fnamemodify(M.msg_file, ':h'), true)
     end, { buffer = true, silent = true, desc = 'Name session' })
+
+    -- Set or clear the token usage limit (gl) - see keymap_gl. The edit view
+    -- returns to insert mode after the popup closes.
+    vim.keymap.set('n', 'gl', function()
+      keymap_gl(vim.fn.fnamemodify(M.msg_file, ':h'), true)
+    end, { buffer = true, silent = true, desc = 'Set token usage limit' })
   end
 
   -- Load user-invocable skills

@@ -70,15 +70,21 @@ impl DisplayClient {
         let usage_file = self.session.usage_file();
         let token_usage_file = self.session.token_usage_file();
         let effort_file = self.session.effort_file();
+        let token_limit_file = self.session.token_limit_file();
         let exe_path =
             std::env::current_exe().context("Failed to determine current executable path")?;
         let parser_path = parser_lib_path(&exe_path);
 
-        // Pre-create usage and token_usage files so the nvim fs_event watchers can
-        // attach immediately instead of retrying. Without this, the watchers give up
+        // Pre-create the status files so the nvim fs_event watchers can attach
+        // immediately instead of retrying. Without this, the watchers give up
         // after ~20 seconds of retries, so if the first assistant response takes longer
         // (or usage fetch fails with e.g. 429), the status bar never updates.
-        for path in [&usage_file, &token_usage_file, &effort_file] {
+        for path in [
+            &usage_file,
+            &token_usage_file,
+            &effort_file,
+            &token_limit_file,
+        ] {
             if !path.exists() {
                 tokio::fs::write(path, "")
                     .await
@@ -108,6 +114,7 @@ impl DisplayClient {
             &parser_path,
             &self.runtime_dir,
             &effort_file,
+            &token_limit_file,
             self.is_subagent,
             self.profile.as_deref().unwrap_or(""),
         ) {
@@ -145,11 +152,12 @@ fn spawn_nvim(
     parser_path: &Path,
     runtime_dir: &Path,
     effort_file: &Path,
+    token_limit_file: &Path,
     is_subagent: bool,
     profile: &str,
 ) -> Result<Child> {
     let lua_cmd = format!(
-        "lua package.path = '{}' .. '/?.lua;' .. package.path; require('tcode').setup_display('{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', {}, '{}')",
+        "lua package.path = '{}' .. '/?.lua;' .. package.path; require('tcode').setup_display('{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', {}, '{}')",
         lua_escape(path_to_str(lua_dir)?),
         lua_escape(path_to_str(display_file)?),
         lua_escape(path_to_str(status_file)?),
@@ -160,6 +168,7 @@ fn spawn_nvim(
         lua_escape(path_to_str(parser_path)?),
         lua_escape(path_to_str(runtime_dir)?),
         lua_escape(path_to_str(effort_file)?),
+        lua_escape(path_to_str(token_limit_file)?),
         is_subagent,
         lua_escape(profile),
     );

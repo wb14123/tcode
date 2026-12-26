@@ -20,6 +20,9 @@ mod display_scan_tests;
 mod project_tests;
 
 #[cfg(test)]
+mod protocol_tests;
+
+#[cfg(test)]
 mod server_tests;
 
 #[cfg(test)]

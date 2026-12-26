@@ -104,6 +104,11 @@ pub enum ClientMessage {
         /// `None` clears the name.
         name: Option<String>,
     },
+    /// Set or clear the session token usage limit (1-100 percent).
+    SetTokenLimit {
+        /// Limit percentage from 1 to 100. `None` clears the limit.
+        limit_percent: Option<u8>,
+    },
     /// Request server shutdown from the runtime owner/supervisor.
     AuthorizedShutdown { owner_token: String },
 }

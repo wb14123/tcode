@@ -63,7 +63,9 @@ use crate::tool::Tool;
 /// `curl -s https://registry.npmjs.org/@anthropic-ai/claude-code/latest | jq -r .version`
 pub const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.280 (external, cli)";
 
-/// Source of the reset moment of a provider rate limit.
+/// Source of the waits that a subscription usage endpoint requires: the reset
+/// moment of a provider rate limit, and the reset moment of the session token
+/// usage limit.
 ///
 /// Used as a fallback when the failing response itself carries no usable reset
 /// hint, e.g. by querying the subscription usage endpoint. Implementations are
@@ -72,6 +74,30 @@ pub const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.280 (external, cli)";
 pub trait RateLimitResetSource: Send + Sync {
     /// Moment the rate limit is expected to lift, or `None` when unknown.
     fn reset_at(&self) -> Pin<Box<dyn Future<Output = Option<SystemTime>> + Send>>;
+
+    /// Wait that the session token usage limit requires before a request, or
+    /// `None` when the request can go out. `fresh` skips the cache and runs a
+    /// lookup unless one is already in flight.
+    fn usage_limit_wait(
+        &self,
+        fresh: bool,
+    ) -> Pin<Box<dyn Future<Output = Option<UsageLimitWait>> + Send>>;
+
+    /// Resolves when the session token usage limit changes, so a wait for the
+    /// limit can end before its reset time. The future subscribes at call time:
+    /// a change after this call resolves it.
+    fn limit_changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+
+/// A wait caused by the session token usage limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageLimitWait {
+    /// Limit percentage that the usage reached, 1 to 100.
+    pub limit_percent: u8,
+    /// Usage percentage of the usage window, rounded to a whole number.
+    pub usage_percent: u8,
+    /// Moment at which the usage window resets.
+    pub reset_at: SystemTime,
 }
 
 // ============================================================================
@@ -517,6 +543,23 @@ pub trait LLM: Send + Sync {
     /// user cancels the turn if a wait is not wanted.
     fn supports_rate_limit_wait(&self) -> bool {
         false
+    }
+
+    /// Wait that the session token usage limit requires before a request, or
+    /// `None` when the request can go out. `fresh` skips the cache and runs a
+    /// lookup unless one is already in flight.
+    fn usage_limit_wait(
+        &self,
+        _fresh: bool,
+    ) -> Pin<Box<dyn Future<Output = Option<UsageLimitWait>> + Send>> {
+        Box::pin(async { None })
+    }
+
+    /// Resolves when the session token usage limit changes. The future
+    /// subscribes at call time. Providers without a usage limit source never
+    /// resolve.
+    fn limit_changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::pending())
     }
 
     /// Generate a new image or edit existing ones.

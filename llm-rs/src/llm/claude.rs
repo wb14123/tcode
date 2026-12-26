@@ -3,6 +3,7 @@
 //! Uses the Anthropic Messages API with OAuth authentication.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use super::token::{RequestError, send_with_token_renewal};
 use super::{
     CLAUDE_CLI_USER_AGENT, ChatOptions, GetTokenFn, LLM, LLMEvent, LLMMessage, ModelInfo,
     RateLimitResetSource, ReasoningEffort, RenewTokenFn, StopReason, TokenProvider, ToolCall,
-    is_manual_only_model, model_max_output_tokens,
+    UsageLimitWait, is_manual_only_model, model_max_output_tokens,
 };
 use crate::tool::Tool;
 
@@ -666,6 +667,23 @@ impl LLM for Claude {
 
     fn supports_rate_limit_wait(&self) -> bool {
         self.use_oauth
+    }
+
+    fn usage_limit_wait(
+        &self,
+        fresh: bool,
+    ) -> Pin<Box<dyn Future<Output = Option<UsageLimitWait>> + Send>> {
+        match self.rate_limit_reset_source.as_ref() {
+            Some(source) => source.usage_limit_wait(fresh),
+            None => Box::pin(async { None }),
+        }
+    }
+
+    fn limit_changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        match self.rate_limit_reset_source.as_ref() {
+            Some(source) => source.limit_changed(),
+            None => Box::pin(std::future::pending()),
+        }
     }
 
     fn available_models(&self) -> Vec<ModelInfo> {

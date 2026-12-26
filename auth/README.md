@@ -8,13 +8,14 @@ The crate is split into a shared generic core and provider-specific submodules:
 
 ```
 auth/src/
-  lib.rs          # OAuthTokens, TokenRefresher trait, BaseTokenManager<R>, OAuthTokenManager trait
+  lib.rs              # OAuthTokens, TokenRefresher trait, BaseTokenManager<R>, OAuthTokenManager trait
+  rate_limit_source.rs # SessionUsage: cached usage snapshot, rate-limit reset source, TokenLimit
   claude/
-    mod.rs        # ClaudeRefresher, TokenManager type alias, load_token_manager()
-    usage.rs      # Claude subscription usage (rate-limit windows)
+    mod.rs            # ClaudeRefresher, TokenManager type alias, load_token_manager()
+    usage.rs          # Claude subscription usage (rate-limit windows)
   openai/
-    mod.rs        # OpenAiRefresher, TokenManager type alias, load_token_manager()
-    usage.rs      # OpenAI subscription usage
+    mod.rs            # OpenAiRefresher, TokenManager type alias, load_token_manager()
+    usage.rs          # OpenAI subscription usage
 ```
 
 ## Key Types
@@ -46,15 +47,16 @@ Each provider module exposes a `TokenManager` type alias (e.g., `claude::TokenMa
 
 ### `OAuthTokenManager` trait
 
-Extends `TokenProvider` with HTTP client access and subscription usage fetching:
+Extends `TokenProvider` with HTTP client access and subscription usage access:
 
 ```rust
 fn client(&self) -> &reqwest::Client;
 async fn fetch_rate_limit_snapshot(&self) -> Result<Option<RateLimitSnapshot>>;
-async fn fetch_formatted_usage(&self) -> Result<Option<String>>;
+fn format_usage(&self, snapshot: &RateLimitSnapshot) -> String;
+fn usage_window<'a>(&self, snapshot: &'a RateLimitSnapshot) -> Option<&'a RateLimitWindow>;
 ```
 
-Implemented by both provider `TokenManager` types so the server can treat them uniformly. `fetch_formatted_usage` is built on `fetch_rate_limit_snapshot`, so each provider has a single fetch-and-parse path and the one-line usage summary can never disagree with the structured data.
+Implemented by both provider `TokenManager` types so the server can treat them uniformly. `format_usage` and `usage_window` read the snapshot that `fetch_rate_limit_snapshot` returned, so the one-line usage summary and the token usage limit check always use the same window and the same percentage.
 
 ### `RateLimitSnapshot` / `RateLimitWindow`
 
@@ -80,11 +82,11 @@ Each provider's `usage` module converts its own wire payload into a snapshot:
 
 `RateLimitSnapshot::blocking_reset_at(now)` returns the latest reset among windows at or over 100% utilisation (a request only succeeds once every exhausted window has reset), falling back to the latest reset among all windows when `limit_reached` is set but no window reports 100%. Resets that already passed `now` are ignored, because a snapshot can be minutes old.
 
-### `rate_limit_reset_source` / `SharedTokenProvider`
+### `SessionUsage` / `SharedTokenProvider`
 
 Two bridges from this crate into `llm-rs`, which cannot know about OAuth or subscription plans:
 
-- `rate_limit_reset_source(Arc<dyn OAuthTokenManager>) -> Arc<dyn llm_rs::llm::RateLimitResetSource>` exposes the usage endpoint as the fallback a provider consults when a failing response carries no reset hint. The answers are cached (30s for a reset time, 5s for "no reset") and a lookup is bounded to 10s, so the provider can share one source with every subagent clone it spawns without hammering a rate-limited endpoint.
+- `SessionUsage` caches one subscription usage snapshot and gives access to it: `formatted_usage()` returns the one-line usage text for the status line from a new lookup that replaces the cache, and `rate_limit_source_with_limit()` returns an `Arc<dyn llm_rs::llm::RateLimitResetSource>` together with the session token usage limit handle (`TokenLimit`). The reset source serves the fallback a provider consults when a failing response carries no reset hint, the wait that the session token usage limit requires before an LLM request, and a `limit_changed()` event that ends an active limit wait when the limit changes. Each lookup is bounded to 10s. All clones of `SessionUsage` share one cache, one limit, and one lookup in flight: the display poll queries the endpoint every 5 minutes, the limit check reuses that lookup for up to 5 minutes and skips the cache after a wait, and the provider rate-limit retry path reuses a lookup for 30s when it reports a blocking reset and for 5s otherwise. A provider and every subagent clone it spawns thus share one cache.
 - `SharedTokenProvider` wraps the same manager as a `llm_rs::llm::TokenProvider`, so the LLM client and the server state refresh one token set.
 
 Both are constructed by the runtime and handed to the provider; the retry policy itself lives in `llm-rs`.
@@ -105,5 +107,6 @@ Token files are profile-aware and mirror tcode's config profile naming:
 1. **Initial login.** `tcode claude-auth` or `tcode openai-auth` runs the PKCE OAuth flow, exchanges the authorization code for tokens, and saves them via the provider's `TokenManager`. With `tcode -p <profile> ...`, the same auth commands save to the matching profile-specific token file.
 2. **Startup.** tcode calls the provider's `TokenManager::load(profile)` to load persisted tokens from disk for the active profile.
 3. **Runtime.** The `TokenManager` is passed to the LLM backend as a `TokenProvider` (via `SharedTokenProvider`). Each API request calls `get_access_token()`, which transparently refreshes if needed.
-4. **Usage display.** The server periodically calls the provider's usage module to fetch rate-limit status for the TUI status bar.
-5. **Rate-limit waiting.** When a `claude-oauth` or `open-ai-oauth` request is rate limited without a usable reset hint in the response, the provider consults `rate_limit_reset_source`, which asks the same token manager for a snapshot of the subscription and returns `blocking_reset_at(now)`.
+4. **Usage display.** The server polls `SessionUsage::formatted_usage()` every 5 minutes and writes the text to the usage file for the TUI status bar.
+5. **Rate-limit waiting.** When a `claude-oauth` or `open-ai-oauth` request is rate limited without a usable reset hint in the response, the provider consults its reset source, which reads the shared `SessionUsage` snapshot and returns `blocking_reset_at(now)`.
+6. **Token usage limit.** A session can set a usage limit with `tcode set-token-limit` or the `gl` key. The server stores the limit in the `TokenLimit` handle that `SessionUsage::rate_limit_source_with_limit()` returned. Before each LLM request, the reset source reports the wait that the limit requires, and `llm-rs` waits for the usage window to reset. A change of the limit ends that wait at once.

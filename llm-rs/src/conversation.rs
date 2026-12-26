@@ -370,6 +370,13 @@ fn rate_limit_wait(reset_at: SystemTime, now: SystemTime, jitter: Duration) -> D
         + jitter
 }
 
+/// Unix epoch seconds of `time`, or 0 when it is before the epoch.
+fn epoch_secs(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MessageEndStatus {
     Succeeded,
@@ -411,6 +418,25 @@ pub enum SystemMessageLevel {
     Info,
     Warning,
     Error,
+}
+
+/// The kind of limit that makes a conversation wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitKind {
+    /// The provider reported that the request rate is too high.
+    #[default]
+    Provider,
+    /// The subscription usage reached the session token usage limit.
+    TokenLimit,
+}
+
+impl RateLimitKind {
+    /// Whether this is a provider rate limit. Only the provider kind is written
+    /// to JSON, so events without a kind field keep their meaning.
+    fn is_provider(&self) -> bool {
+        *self == Self::Provider
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,15 +660,25 @@ pub enum Message {
         reason: String,
     },
 
-    /// Broadcast when the provider reported a rate limit and the conversation
-    /// waits for the limit to reset before retrying.
+    /// Broadcast when the conversation waits for a limit to reset before it
+    /// sends the request again: either the provider rate limit or the session
+    /// token usage limit.
     LLMRateLimited {
-        /// Human-readable reason from the provider
+        /// Human-readable reason for the wait
         reason: String,
         /// Unix epoch seconds at which the limit is expected to reset
         reset_at_epoch_secs: i64,
         /// How long the conversation waits before retrying, in seconds
         wait_secs: u64,
+        /// Which limit made the conversation wait
+        #[serde(default, skip_serializing_if = "RateLimitKind::is_provider")]
+        kind: RateLimitKind,
+        /// Token usage limit that the usage reached, for a token limit wait
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_percent: Option<u8>,
+        /// Usage percentage of the usage window, for a token limit wait
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage_percent: Option<u8>,
     },
 
     /// Broadcast when a rate-limit wait is over and the request is retried.
@@ -1896,6 +1932,17 @@ enum StreamResult {
     },
 }
 
+/// How a rate-limit wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitEnd {
+    /// The wait reached the end of its sleep.
+    Reset,
+    /// The session token usage limit changed.
+    LimitChanged,
+    /// The turn was cancelled. The cancelled end is broadcast already.
+    Cancelled,
+}
+
 /// Multi round LLM conversation. Thread and async safe.
 impl Conversation {
     fn broadcast_msg(&self, msg: Message) -> Result<()> {
@@ -1917,6 +1964,27 @@ impl Conversation {
             aggregate_cache_read_tokens: self.aggregate_cache_read_tokens,
             tool_call_count: 0,
         })
+    }
+
+    /// Sleep for `wait` until it ends, `cancel_token` fires, or `interrupt`
+    /// resolves. Ties go to the cancel and the interrupt. On cancel, broadcast
+    /// the cancelled end.
+    async fn wait_for_reset(
+        &self,
+        wait: Duration,
+        cancel_token: &CancellationToken,
+        interrupt: impl Future<Output = ()> + Send,
+    ) -> Result<WaitEnd> {
+        let end = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => WaitEnd::Cancelled,
+            _ = interrupt => WaitEnd::LimitChanged,
+            _ = tokio::time::sleep(wait) => WaitEnd::Reset,
+        };
+        if end == WaitEnd::Cancelled {
+            self.broadcast_cancelled_end()?;
+        }
+        Ok(end)
     }
 
     fn snapshot_state(&self) -> ConversationState {
@@ -2183,6 +2251,61 @@ impl Conversation {
         })?;
 
         for attempt in 0..=max_retries {
+            // Wait for the session token usage limit to clear. The wait spends
+            // no retry attempt. A wait that ends at its reset reads new usage
+            // data, so a short wait cannot reuse the usage of the window that
+            // just reset. A wait that ends because the limit changed re-checks
+            // the new limit against the cached usage snapshot, so the new
+            // limit applies without a usage endpoint request. A cancel ends
+            // the turn while the usage lookup of the check is still in flight.
+            let mut fresh = false;
+            loop {
+                // The limit-change future starts before the lookup, so a
+                // change that lands during the lookup still ends the wait that
+                // follows.
+                let limit_changed = self.llm.limit_changed();
+                let wait = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        self.broadcast_cancelled_end()?;
+                        return Ok(());
+                    }
+                    wait = self.llm.usage_limit_wait(fresh) => wait,
+                };
+                let Some(wait) = wait else { break };
+                let sleep =
+                    rate_limit_wait(wait.reset_at, SystemTime::now(), rate_limit_wait_jitter());
+                let reset_at_epoch_secs = epoch_secs(wait.reset_at);
+                let wait_secs = sleep.as_secs();
+                tracing::info!(
+                    limit_percent = wait.limit_percent,
+                    usage_percent = wait.usage_percent,
+                    reset_at_epoch_secs,
+                    wait_secs,
+                    "token usage limit reached; waiting for the window to reset"
+                );
+                self.broadcast_msg(Message::LLMRateLimited {
+                    reason: format!(
+                        "token usage {}% is at or above the limit {}%",
+                        wait.usage_percent, wait.limit_percent
+                    ),
+                    reset_at_epoch_secs,
+                    wait_secs,
+                    kind: RateLimitKind::TokenLimit,
+                    limit_percent: Some(wait.limit_percent),
+                    usage_percent: Some(wait.usage_percent),
+                })?;
+                match self
+                    .wait_for_reset(sleep, &cancel_token, limit_changed)
+                    .await?
+                {
+                    WaitEnd::Cancelled => return Ok(()),
+                    WaitEnd::Reset => fresh = true,
+                    WaitEnd::LimitChanged => fresh = false,
+                }
+                self.broadcast_msg(Message::LLMRateLimitResumed {})?;
+            }
+
             let mut got_content = false;
             let mut accumulated_text = String::new();
             let mut pending_tool_calls = Vec::new();
@@ -2378,10 +2501,7 @@ impl Conversation {
                 StreamResult::RateLimited { message, reset_at } => {
                     let wait =
                         rate_limit_wait(reset_at, SystemTime::now(), rate_limit_wait_jitter());
-                    let reset_at_epoch_secs = reset_at
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or_default();
+                    let reset_at_epoch_secs = epoch_secs(reset_at);
                     let wait_secs = wait.as_secs();
                     tracing::info!(
                         reset_at_epoch_secs,
@@ -2392,14 +2512,17 @@ impl Conversation {
                         reason: message,
                         reset_at_epoch_secs,
                         wait_secs,
+                        kind: RateLimitKind::Provider,
+                        limit_percent: None,
+                        usage_percent: None,
                     })?;
-                    tokio::select! {
-                        biased;
-                        _ = cancel_token.cancelled() => {
-                            self.broadcast_cancelled_end()?;
-                            return Ok(());
-                        }
-                        _ = tokio::time::sleep(wait) => {}
+                    // A provider wait ends only at its reset or on a cancel: a
+                    // session token usage limit change does not shorten it.
+                    if let WaitEnd::Cancelled = self
+                        .wait_for_reset(wait, &cancel_token, std::future::pending())
+                        .await?
+                    {
+                        return Ok(());
                     }
                     self.broadcast_msg(Message::LLMRateLimitResumed {})?;
                     // The wait spends this attempt, so the loop advances without

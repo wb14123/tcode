@@ -76,7 +76,6 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -182,6 +181,17 @@ fn non_empty_session_name(value: &str) -> std::result::Result<String, String> {
         Err("a name must not be empty; use --clear to remove the name".to_string())
     } else {
         Ok(value.to_string())
+    }
+}
+
+/// Accept a session token usage limit percentage from 1 to 100.
+fn token_limit_percent(value: &str) -> std::result::Result<u8, String> {
+    const ERROR: &str = "token limit must be an integer from 1 to 100";
+    let percent = value.parse::<u8>().map_err(|_| ERROR.to_string())?;
+    if (1..=100).contains(&percent) {
+        Ok(percent)
+    } else {
+        Err(ERROR.to_string())
     }
 }
 
@@ -296,6 +306,19 @@ enum Commands {
         )]
         name: Option<String>,
         /// Remove the name
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Set or clear the session token usage limit (claude-oauth and open-ai-oauth sessions only)
+    SetTokenLimit {
+        /// Limit percentage, 1-100. Required unless --clear is given.
+        #[arg(
+            value_parser = token_limit_percent,
+            conflicts_with = "clear",
+            required_unless_present = "clear"
+        )]
+        percent: Option<u8>,
+        /// Remove the limit
         #[arg(long)]
         clear: bool,
     },
@@ -615,6 +638,15 @@ fn root_session_id(session_id: &str) -> String {
         .next()
         .unwrap_or(session_id)
         .to_string()
+}
+
+/// Reject a session ID that names a subagent conversation. The token usage
+/// limit belongs to the root session that owns the account usage.
+fn ensure_token_limit_session(session_id: &str) -> Result<()> {
+    if root_session_id(session_id) != session_id {
+        bail!("only root sessions can set a token limit");
+    }
+    Ok(())
 }
 
 /// Resolve session ID from CLI option, falling back to interactive picker.
@@ -1092,7 +1124,8 @@ async fn main() -> Result<()> {
             tools::set_search_engine(search_engine);
             let container_config =
                 resolve_container_config(&container, &container_runtime, no_container).await?;
-            let (llm, model, token_manager) = create_llm(&config, profile.as_deref()).await?;
+            let (llm, model, session_usage, token_limit) =
+                create_llm(&config, profile.as_deref()).await?;
             let mut chat_options = build_chat_options(&config);
             if let Some(ref effort) = config.reasoning_effort {
                 chat_options.reasoning_effort = Some(effort.clone());
@@ -1110,7 +1143,8 @@ async fn main() -> Result<()> {
                 chat_options,
                 config.max_subagent_depth.unwrap_or(10),
                 config.subagent_model_selection.unwrap_or(false),
-                token_manager,
+                session_usage,
+                token_limit,
                 container_config,
                 server::ServerRuntimeOptions {
                     owner_kind: RuntimeOwnerKind::Serve,
@@ -1249,6 +1283,24 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Commands::SetTokenLimit { percent, .. }) => {
+            let session_id = require_session(session)?;
+            ensure_token_limit_session(&session_id)?;
+            let session = Session::new(session_id)?;
+            let success_msg = match percent {
+                Some(percent) => format!("Token limit set to {percent}%"),
+                None => "Token limit cleared".to_string(),
+            };
+            send_server_message_strict(
+                &session,
+                protocol::ClientMessage::SetTokenLimit {
+                    limit_percent: percent,
+                },
+            )
+            .await?;
+            println!("{success_msg}");
+            Ok(())
+        }
         Some(Commands::Attach) => {
             let config = load_cfg()?;
             let session_id = match session_id_or_pick(session)? {
@@ -1304,7 +1356,7 @@ async fn main() -> Result<()> {
                     );
                 }
                 RuntimeProbeStatus::NoSocket | RuntimeProbeStatus::NoListener => {
-                    let (llm, model, token_manager) =
+                    let (llm, model, session_usage, token_limit) =
                         create_llm(&config, profile.as_deref()).await?;
                     let mut chat_options = build_chat_options(&config);
                     if let Some(ref effort) = config.reasoning_effort {
@@ -1317,7 +1369,8 @@ async fn main() -> Result<()> {
                         llm,
                         model,
                         chat_options,
-                        token_manager,
+                        session_usage,
+                        token_limit,
                         container_config,
                     })
                 }
@@ -1717,7 +1770,7 @@ async fn run_unified(
     )?;
     let session = Session::new(session_id.clone())?;
     initialize_new_session_mode(&session, requested_mode)?;
-    let (llm, model, token_manager) = create_llm(&config, profile).await?;
+    let (llm, model, session_usage, token_limit) = create_llm(&config, profile).await?;
     let mut chat_options = build_chat_options(&config);
     if let Some(ref effort) = config.reasoning_effort {
         chat_options.reasoning_effort = Some(effort.clone());
@@ -1726,7 +1779,8 @@ async fn run_unified(
         llm,
         model,
         chat_options,
-        token_manager,
+        session_usage,
+        token_limit,
         container_config,
     });
 
@@ -1983,7 +2037,8 @@ struct RuntimeDependencies {
     llm: Box<dyn LLM>,
     model: String,
     chat_options: ChatOptions,
-    token_manager: Option<Arc<dyn auth::OAuthTokenManager>>,
+    session_usage: Option<auth::SessionUsage>,
+    token_limit: Option<auth::TokenLimit>,
     container_config: Option<llm_rs::tool::ContainerConfig>,
 }
 
@@ -2110,7 +2165,8 @@ async fn run_unified_with_session(
                 llm,
                 model,
                 chat_options,
-                token_manager,
+                session_usage,
+                token_limit,
                 container_config,
             } = runtime_deps.ok_or_else(|| {
                 anyhow!(
@@ -2131,7 +2187,8 @@ async fn run_unified_with_session(
                 chat_options,
                 max_subagent_depth,
                 subagent_model_selection,
-                token_manager,
+                session_usage,
+                token_limit,
                 container_config,
                 server::ServerRuntimeOptions {
                     owner_kind: RuntimeOwnerKind::Cli,

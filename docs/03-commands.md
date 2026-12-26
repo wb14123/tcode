@@ -419,6 +419,34 @@ tcode --session <id> set-name --clear
 
 ---
 
+### `tcode set-token-limit`
+
+Sets or clears the token usage limit of the session. The `gl` keybinding runs this command from the display and edit views. Only root sessions can set a limit, and the session must use the `claude-oauth` or `open-ai-oauth` provider. The server for the session must run.
+
+The limit is a usage percentage from 1 to 100. Before each LLM request, tcode compares the rounded usage percentage of the displayed window with the limit, and waits for the window to reset when the usage is at or above the limit. The limit is held in memory only and is lost when the server stops; the server clears the limit file at startup.
+
+An empty or spaces-only input in the TUI, or `0`, is sent as `--clear`. A value outside 1 to 100 fails with `token limit must be an integer from 1 to 100`; put `--` before a negative value, for example `tcode --session <id> set-token-limit -- -1`, so the parser reads it as the value. A session that does not use an OAuth provider fails with `token limit is only supported for claude-oauth and open-ai-oauth sessions`. A subagent session ID fails with `only root sessions can set a token limit`.
+
+```
+tcode --session <id> set-token-limit <percent>
+tcode --session <id> set-token-limit --clear
+```
+
+**Flags:**
+
+| Flag | Description |
+|------|-------------|
+| `--session <id>` | **(required)** Root session ID |
+| `--clear` | Remove the limit. Conflicts with `<percent>`. |
+
+**Arguments:**
+
+| Argument | Description |
+|----------|-------------|
+| `<percent>` | Usage limit from 1 to 100. Required unless `--clear` is given. |
+
+---
+
 ### `tcode open-tool-call`
 
 Opens a tool-call detail view in a new tmux window.

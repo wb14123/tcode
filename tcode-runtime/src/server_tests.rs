@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use llm_rs::conversation::{
     BroadcastMessage, ConversationClient, ConversationManager, ConversationOptions,
-    ConversationState, Message, MessageEndStatus,
+    ConversationState, Message, MessageEndStatus, RateLimitKind,
 };
 use llm_rs::llm::{ChatOptions, LLM, LLMEvent, LLMMessage, ModelInfo};
 use llm_rs::permission::{
@@ -126,6 +126,16 @@ fn test_server_with_owner(
     owner_token: &str,
     owner_kind: RuntimeOwnerKind,
 ) -> Server {
+    test_server_with_token_limit(socket_path, session_dir, owner_token, owner_kind, None)
+}
+
+fn test_server_with_token_limit(
+    socket_path: PathBuf,
+    session_dir: PathBuf,
+    owner_token: &str,
+    owner_kind: RuntimeOwnerKind,
+    token_limit: Option<auth::TokenLimit>,
+) -> Server {
     Server::new_with_runtime_options(
         socket_path,
         session_dir.join("display.jsonl"),
@@ -140,6 +150,7 @@ fn test_server_with_owner(
         10,
         false,
         None,
+        token_limit,
         None,
         ServerRuntimeOptions {
             owner_kind,
@@ -247,6 +258,27 @@ async fn start_test_runtime(
         socket_path.to_path_buf(),
         session_dir.to_path_buf(),
         owner_token,
+    );
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(server.run(Some(ready_tx)));
+    ready_rx.await??;
+    Ok(handle)
+}
+
+/// Start a runtime server with a token limit handle and wait until it accepts
+/// messages.
+async fn start_test_runtime_with_limit(
+    socket_path: &Path,
+    session_dir: &Path,
+    owner_token: &str,
+    token_limit: Option<auth::TokenLimit>,
+) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+    let server = test_server_with_token_limit(
+        socket_path.to_path_buf(),
+        session_dir.to_path_buf(),
+        owner_token,
+        RuntimeOwnerKind::Serve,
+        token_limit,
     );
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(server.run(Some(ready_tx)));
@@ -652,6 +684,7 @@ async fn web_only_runtime_reports_mode_and_registers_only_web_tools() -> anyhow:
         false,
         None,
         None,
+        None,
         ServerRuntimeOptions {
             owner_kind: RuntimeOwnerKind::Serve,
             session_mode: SessionMode::WebOnly,
@@ -720,6 +753,7 @@ async fn web_only_runtime_registers_generate_image_when_supported() -> anyhow::R
         false,
         None,
         None,
+        None,
         ServerRuntimeOptions {
             owner_kind: RuntimeOwnerKind::Serve,
             session_mode: SessionMode::WebOnly,
@@ -771,6 +805,7 @@ async fn normal_runtime_registers_generate_image_when_supported() -> anyhow::Res
         ChatOptions::default(),
         10,
         false,
+        None,
         None,
         None,
         ServerRuntimeOptions {
@@ -1364,4 +1399,262 @@ async fn set_session_name_over_socket_rejects_invalid_name() -> anyhow::Result<(
     assert_eq!(std::fs::read(&meta_path)?, before, "the meta file changed");
 
     shutdown_test_runtime(socket_path, owner_token, handle).await
+}
+
+/// A `SetTokenLimit` message stores the limit in the handle and writes the
+/// decimal value to the limit file. A clear empties both.
+#[tokio::test]
+async fn set_token_limit_over_socket_writes_the_file_and_sets_the_handle() -> anyhow::Result<()> {
+    let dir = TestDir::new("r");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let _home_guard = HomeGuard::set(&home);
+    let session_dir = dir.path().join("abc123xy");
+    std::fs::create_dir_all(&session_dir)?;
+    let socket_path = dir.path().join("s");
+    let owner_token = "owner-token";
+    let token_limit = auth::TokenLimit::default();
+    let limit_file = session_dir.join("token_limit.txt");
+
+    let handle = start_test_runtime_with_limit(
+        &socket_path,
+        &session_dir,
+        owner_token,
+        Some(token_limit.clone()),
+    )
+    .await?;
+
+    for percent in [80u8, 1, 100] {
+        let response = send_socket_message(
+            socket_path.clone(),
+            &ClientMessage::SetTokenLimit {
+                limit_percent: Some(percent),
+            },
+        )
+        .await?;
+        assert!(
+            matches!(response, Some(ServerMessage::Ack)),
+            "expected an Ack for limit {percent}, got {response:?}"
+        );
+        assert_eq!(token_limit.get(), Some(percent));
+        assert_eq!(std::fs::read_to_string(&limit_file)?, percent.to_string());
+    }
+
+    let response = send_socket_message(
+        socket_path.clone(),
+        &ClientMessage::SetTokenLimit {
+            limit_percent: None,
+        },
+    )
+    .await?;
+    assert!(
+        matches!(response, Some(ServerMessage::Ack)),
+        "expected an Ack for the clear, got {response:?}"
+    );
+    assert_eq!(token_limit.get(), None);
+    assert_eq!(std::fs::read_to_string(&limit_file)?, "");
+
+    shutdown_test_runtime(socket_path, owner_token, handle).await
+}
+
+/// Limit values outside 1 to 100 get an `Error` reply and change nothing.
+#[tokio::test]
+async fn set_token_limit_over_socket_rejects_values_out_of_range() -> anyhow::Result<()> {
+    let dir = TestDir::new("r");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let _home_guard = HomeGuard::set(&home);
+    let session_dir = dir.path().join("abc123xy");
+    std::fs::create_dir_all(&session_dir)?;
+    let socket_path = dir.path().join("s");
+    let owner_token = "owner-token";
+    let token_limit = auth::TokenLimit::default();
+    let limit_file = session_dir.join("token_limit.txt");
+
+    let handle = start_test_runtime_with_limit(
+        &socket_path,
+        &session_dir,
+        owner_token,
+        Some(token_limit.clone()),
+    )
+    .await?;
+
+    let response = send_socket_message(
+        socket_path.clone(),
+        &ClientMessage::SetTokenLimit {
+            limit_percent: Some(80),
+        },
+    )
+    .await?;
+    assert!(matches!(response, Some(ServerMessage::Ack)));
+
+    for percent in [0u8, 101, 255] {
+        let response = send_socket_message(
+            socket_path.clone(),
+            &ClientMessage::SetTokenLimit {
+                limit_percent: Some(percent),
+            },
+        )
+        .await?;
+        let Some(ServerMessage::Error { message }) = response else {
+            anyhow::bail!("expected an error reply for limit {percent}, got {response:?}");
+        };
+        assert!(
+            message.contains("between 1 and 100"),
+            "unexpected error message for limit {percent}: {message}"
+        );
+        assert_eq!(token_limit.get(), Some(80));
+        assert_eq!(std::fs::read_to_string(&limit_file)?, "80");
+    }
+
+    shutdown_test_runtime(socket_path, owner_token, handle).await
+}
+
+/// Concurrent `SetTokenLimit` messages keep the limit file and the handle with
+/// the same value.
+#[tokio::test]
+async fn concurrent_token_limit_updates_keep_the_file_and_the_handle_equal() -> anyhow::Result<()> {
+    let dir = TestDir::new("r");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let _home_guard = HomeGuard::set(&home);
+    let session_dir = dir.path().join("abc123xy");
+    std::fs::create_dir_all(&session_dir)?;
+    let socket_path = dir.path().join("s");
+    let owner_token = "owner-token";
+    let token_limit = auth::TokenLimit::default();
+    let limit_file = session_dir.join("token_limit.txt");
+
+    let handle = start_test_runtime_with_limit(
+        &socket_path,
+        &session_dir,
+        owner_token,
+        Some(token_limit.clone()),
+    )
+    .await?;
+
+    for round in 0..16u8 {
+        let first = 1 + (round * 7) % 100;
+        let second = 1 + (round * 7 + 50) % 100;
+        let first_message = ClientMessage::SetTokenLimit {
+            limit_percent: Some(first),
+        };
+        let second_message = ClientMessage::SetTokenLimit {
+            limit_percent: Some(second),
+        };
+        let (first_response, second_response) = tokio::join!(
+            send_socket_message(socket_path.clone(), &first_message),
+            send_socket_message(socket_path.clone(), &second_message),
+        );
+        assert!(
+            matches!(first_response?, Some(ServerMessage::Ack)),
+            "expected an Ack for limit {first} in round {round}"
+        );
+        assert!(
+            matches!(second_response?, Some(ServerMessage::Ack)),
+            "expected an Ack for limit {second} in round {round}"
+        );
+        let file_text = std::fs::read_to_string(&limit_file)?;
+        let handle_text = token_limit
+            .get()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        assert_eq!(
+            file_text, handle_text,
+            "the file and the handle must match after round {round}"
+        );
+    }
+
+    shutdown_test_runtime(socket_path, owner_token, handle).await
+}
+
+/// A session without an OAuth usage source rejects set and clear commands.
+#[tokio::test]
+async fn set_token_limit_over_socket_rejects_a_non_oauth_session() -> anyhow::Result<()> {
+    let dir = TestDir::new("r");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let _home_guard = HomeGuard::set(&home);
+    let session_dir = dir.path().join("abc123xy");
+    std::fs::create_dir_all(&session_dir)?;
+    let socket_path = dir.path().join("s");
+    let owner_token = "owner-token";
+    let limit_file = session_dir.join("token_limit.txt");
+
+    let handle =
+        start_test_runtime_with_limit(&socket_path, &session_dir, owner_token, None).await?;
+
+    let expected = "token limit is only supported for claude-oauth and open-ai-oauth sessions";
+    for limit_percent in [Some(80), None] {
+        let response = send_socket_message(
+            socket_path.clone(),
+            &ClientMessage::SetTokenLimit { limit_percent },
+        )
+        .await?;
+        let Some(ServerMessage::Error { message }) = response else {
+            anyhow::bail!("expected an error reply, got {response:?}");
+        };
+        assert_eq!(message, expected);
+    }
+    assert_eq!(std::fs::read_to_string(&limit_file)?, "");
+
+    shutdown_test_runtime(socket_path, owner_token, handle).await
+}
+
+/// A limit file left by a previous run is empty after the runtime starts.
+#[tokio::test]
+async fn startup_clears_a_stale_token_limit_file() -> anyhow::Result<()> {
+    let dir = TestDir::new("r");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let _home_guard = HomeGuard::set(&home);
+    let session_dir = dir.path().join("abc123xy");
+    std::fs::create_dir_all(&session_dir)?;
+    let socket_path = dir.path().join("s");
+    let owner_token = "owner-token";
+    let limit_file = session_dir.join("token_limit.txt");
+    std::fs::write(&limit_file, "80")?;
+    let token_limit = auth::TokenLimit::default();
+
+    let handle = start_test_runtime_with_limit(
+        &socket_path,
+        &session_dir,
+        owner_token,
+        Some(token_limit.clone()),
+    )
+    .await?;
+
+    assert_eq!(std::fs::read_to_string(&limit_file)?, "");
+    assert_eq!(token_limit.get(), None);
+
+    shutdown_test_runtime(socket_path, owner_token, handle).await
+}
+
+/// The status text names the limit for a token limit wait and keeps the
+/// provider text for a provider rate limit.
+#[test]
+fn rate_limit_status_text_formats_both_kinds() -> anyhow::Result<()> {
+    let reset_secs = 1_780_000_000;
+    let reset_at = chrono::DateTime::from_timestamp(reset_secs, 0)
+        .ok_or_else(|| anyhow::anyhow!("test timestamp out of range"))?
+        .with_timezone(&chrono::Local);
+    let retry_at = reset_at.format("%Y-%m-%d %H:%M").to_string();
+
+    assert_eq!(
+        crate::server::rate_limit_status_text(reset_secs, RateLimitKind::Provider, None),
+        Some(format!("Rate limited; retrying at {retry_at}"))
+    );
+    assert_eq!(
+        crate::server::rate_limit_status_text(reset_secs, RateLimitKind::TokenLimit, Some(80)),
+        Some(format!("Token limit 80% reached; retrying at {retry_at}"))
+    );
+    assert_eq!(
+        crate::server::rate_limit_status_text(reset_secs, RateLimitKind::TokenLimit, None),
+        Some(format!("Rate limited; retrying at {retry_at}"))
+    );
+    assert_eq!(
+        crate::server::rate_limit_status_text(i64::MAX, RateLimitKind::TokenLimit, Some(80)),
+        None
+    );
+    Ok(())
 }

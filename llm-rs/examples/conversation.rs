@@ -13,7 +13,7 @@ use std::env;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use llm_rs::conversation::{ConversationManager, ConversationOptions, Message};
+use llm_rs::conversation::{ConversationManager, ConversationOptions, Message, RateLimitKind};
 use llm_rs::llm::{ChatOptions, OpenRouter, ReasoningEffort};
 use llm_rs::tool;
 use tokio_stream::StreamExt;
@@ -314,11 +314,24 @@ fn print_message(msg: &Message) {
             reason,
             reset_at_epoch_secs,
             wait_secs,
+            kind,
+            limit_percent,
+            usage_percent,
+            ..
         } => {
-            println!(
-                "    [Rate limited: retrying at {} (in {}s): {}]",
-                reset_at_epoch_secs, wait_secs, reason
-            );
+            if let (RateLimitKind::TokenLimit, Some(limit), Some(usage)) =
+                (kind, limit_percent, usage_percent)
+            {
+                println!(
+                    "    [Token limit {}% reached (usage {}%): retrying at {} (in {}s)]",
+                    limit, usage, reset_at_epoch_secs, wait_secs
+                );
+            } else {
+                println!(
+                    "    [Rate limited: retrying at {} (in {}s): {}]",
+                    reset_at_epoch_secs, wait_secs, reason
+                );
+            }
         }
         Message::LLMRateLimitResumed {} => {
             println!("    [Rate limit wait finished]");

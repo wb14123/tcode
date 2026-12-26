@@ -167,6 +167,20 @@ fn claude_format_usage_without_5h_window_reports_no_data() {
 }
 
 #[test]
+fn claude_usage_window_is_the_5h_window() {
+    let payload = claude_payload(
+        Some(claude_window(42.5, Some(utc(1_800)))),
+        Some(claude_window(10.0, None)),
+    );
+
+    let snapshot = claude_usage::to_rate_limit_snapshot(&payload);
+
+    let window = claude_usage::usage_window(&snapshot).expect("expected the 5h window");
+    assert_eq!(window.name, "5h");
+    assert_eq!(window.utilization, 42.5);
+}
+
+#[test]
 fn openai_snapshot_names_and_parses_windows() {
     let payload = openai_payload(
         false,
@@ -258,4 +272,27 @@ fn openai_format_usage_without_primary_window_reports_no_data() {
     let snapshot = openai_usage::to_rate_limit_snapshot(&payload);
 
     assert_eq!(openai_usage::format_usage(&snapshot), "no usage data");
+}
+
+#[test]
+fn openai_usage_window_is_the_primary_window() {
+    let payload = openai_payload(
+        false,
+        Some(openai_window(42, 1_800)),
+        Some(openai_window(10, 3_600)),
+    );
+
+    let snapshot = openai_usage::to_rate_limit_snapshot(&payload);
+
+    let window = openai_usage::usage_window(&snapshot).expect("expected the primary window");
+    assert_eq!(window.name, "primary");
+    assert_eq!(window.utilization, 42.0);
+}
+
+#[test]
+fn rounded_percent_rounds_and_clamps_to_the_percent_range() {
+    assert_eq!(crate::rounded_percent(79.6), 80);
+    assert_eq!(crate::rounded_percent(100.6), 100);
+    assert_eq!(crate::rounded_percent(-1.0), 0);
+    assert_eq!(crate::rounded_percent(f64::NAN), 0);
 }

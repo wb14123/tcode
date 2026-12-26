@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{RateLimitSnapshot, RateLimitWindow};
 
+/// The window that represents the session usage.
+const USAGE_WINDOW: &str = "primary";
+
 /// Top-level response from `GET /backend-api/wham/usage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionUsage {
@@ -133,12 +136,18 @@ fn parse_reset_at(reset_at: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(reset_at, 0).single()
 }
 
+/// The window that represents the session usage, or `None` when the snapshot
+/// reports no such window.
+pub fn usage_window(snapshot: &RateLimitSnapshot) -> Option<&RateLimitWindow> {
+    snapshot.window(USAGE_WINDOW)
+}
+
 /// Format a [`RateLimitSnapshot`] into a human-readable one-line summary.
 ///
 /// Shows the primary window's usage percentage and time until reset.
 /// If the rate limit has been reached, prefixes the output with a warning.
 pub fn format_usage(snapshot: &RateLimitSnapshot) -> String {
-    let Some(window) = snapshot.window("primary") else {
+    let Some(window) = usage_window(snapshot) else {
         return "no usage data".to_string();
     };
 
@@ -148,7 +157,7 @@ pub fn format_usage(snapshot: &RateLimitSnapshot) -> String {
         .unwrap_or_else(|| "unknown".to_string());
     let base = format!(
         "{}% used, resets in {}",
-        window.utilization.round() as i64,
+        crate::rounded_percent(window.utilization),
         reset_str
     );
 

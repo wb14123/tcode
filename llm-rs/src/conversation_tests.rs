@@ -11,6 +11,7 @@ mod tests {
     use crate::fetch_budget::{DEFAULT_WEB_FETCH_CHAR_BUDGET, WebFetchBudget, WebFetchBudgetFile};
     use crate::llm::{
         ChatOptions, LLM, LLMEvent, LLMMessage, ModelInfo, ReasoningEffort, StopReason, ToolCall,
+        UsageLimitWait,
     };
     use crate::media::{ContentPart, MediaData};
     use crate::permission::{
@@ -18,7 +19,8 @@ mod tests {
     };
     use crate::tool::{CancellationToken, Tool, ToolContext};
     use parking_lot::Mutex;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::sync::Arc;
@@ -720,6 +722,16 @@ mod tests {
         responses: Vec<MockResponse>,
         required_session_read: Option<(Arc<PermissionManager>, PermissionKey)>,
         supports_rate_limit_wait: bool,
+        /// Scripted answers of `usage_limit_wait`; `None` once exhausted.
+        usage_limit_waits: VecDeque<Option<UsageLimitWait>>,
+        /// Whether `usage_limit_wait` never answers.
+        stalled_usage_limit_wait: bool,
+        /// The `fresh` flag of each `usage_limit_wait` call, in call order.
+        limit_checks: Vec<bool>,
+        /// Fires the `limit_changed` future of the conversation.
+        limit_changes: Arc<tokio::sync::Notify>,
+        /// Number of `chat` calls.
+        chat_calls: usize,
     }
 
     impl MockLlm {
@@ -729,8 +741,43 @@ mod tests {
                     responses,
                     required_session_read: None,
                     supports_rate_limit_wait: true,
+                    usage_limit_waits: VecDeque::new(),
+                    stalled_usage_limit_wait: false,
+                    limit_checks: Vec::new(),
+                    limit_changes: Arc::new(tokio::sync::Notify::new()),
+                    chat_calls: 0,
                 })),
             }
+        }
+
+        /// End the running limit wait of the conversation as a limit change
+        /// does. A call that lands before the conversation waits is kept, so
+        /// the wait still ends at once.
+        fn notify_limit_change(&self) {
+            self.inner.lock().limit_changes.notify_one();
+        }
+
+        /// Script the answers of `usage_limit_wait`. The mock answers `None`
+        /// when the script is exhausted.
+        fn with_usage_limit_waits(self, waits: Vec<Option<UsageLimitWait>>) -> Self {
+            self.inner.lock().usage_limit_waits = waits.into();
+            self
+        }
+
+        /// Make `usage_limit_wait` never answer.
+        fn with_stalled_usage_limit_wait(self) -> Self {
+            self.inner.lock().stalled_usage_limit_wait = true;
+            self
+        }
+
+        /// The `fresh` flag of each `usage_limit_wait` call, in call order.
+        fn limit_checks(&self) -> Vec<bool> {
+            self.inner.lock().limit_checks.clone()
+        }
+
+        /// Number of `chat` calls.
+        fn chat_calls(&self) -> usize {
+            self.inner.lock().chat_calls
         }
 
         fn requiring_session_read(
@@ -764,6 +811,7 @@ mod tests {
             _options: &ChatOptions,
         ) -> Pin<Box<dyn Stream<Item = LLMEvent> + Send>> {
             let mut inner = self.inner.lock();
+            inner.chat_calls += 1;
             let response = inner.responses.remove(0);
             match response {
                 MockResponse::Events(events) => Box::pin(tokio_stream::iter(events)),
@@ -782,6 +830,26 @@ mod tests {
 
         fn supports_rate_limit_wait(&self) -> bool {
             self.inner.lock().supports_rate_limit_wait
+        }
+
+        fn usage_limit_wait(
+            &self,
+            fresh: bool,
+        ) -> Pin<Box<dyn Future<Output = Option<UsageLimitWait>> + Send>> {
+            let mut inner = self.inner.lock();
+            inner.limit_checks.push(fresh);
+            if inner.stalled_usage_limit_wait {
+                return Box::pin(std::future::pending());
+            }
+            let wait = inner.usage_limit_waits.pop_front().unwrap_or(None);
+            Box::pin(async move { wait })
+        }
+
+        fn limit_changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let limit_changes = Arc::clone(&self.inner.lock().limit_changes);
+            Box::pin(async move {
+                limit_changes.notified().await;
+            })
         }
 
         fn available_models(&self) -> Vec<ModelInfo> {
@@ -922,6 +990,60 @@ mod tests {
                     }
                     _ = &mut deadline => break,
                 }
+            }
+        }
+
+        Ok(messages)
+    }
+
+    /// Drive one chat turn on one conversation started with the given
+    /// options, call `react` for every message the conversation broadcasts,
+    /// and collect every message until the assistant turn ends. The deadline
+    /// is long in virtual time so hours-long waits elapse before it fires
+    /// while a stalled conversation still terminates.
+    async fn drive_conversation_reacting(
+        mock: MockLlm,
+        chat_options: ChatOptions,
+        dir: &Path,
+        react: impl Fn(&crate::conversation::Message),
+    ) -> anyhow::Result<Vec<Arc<crate::conversation::BroadcastMessage>>> {
+        use crate::conversation::{BroadcastMessage, Message};
+        let permissions_file = dir.join("permissions.json");
+        std::fs::write(&permissions_file, "[]")?;
+        let manager = ConversationManager::new(permissions_file, None);
+
+        let (_conv_id, client) = manager.new_conversation_with_id(
+            "test-conv".to_string(),
+            Box::new(mock),
+            "test-model",
+            vec![],
+            chat_options,
+            options(Some(dir.to_path_buf())),
+        )?;
+
+        let mut stream = client.subscribe();
+        let mut messages: Vec<Arc<BroadcastMessage>> = Vec::new();
+        client.send_chat("Hello").await?;
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(30 * 24 * 3600));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                msg = stream.next() => {
+                    match msg {
+                        Some(Ok(m)) => {
+                            let is_end = matches!(&m.msg, Message::AssistantMessageEnd { .. });
+                            react(&m.msg);
+                            messages.push(m);
+                            if is_end {
+                                break;
+                            }
+                        }
+                        Some(Err(BroadcastStreamRecvError::Lagged(_))) => continue,
+                        None => break,
+                    }
+                }
+                _ = &mut deadline => break,
             }
         }
 
@@ -1555,9 +1677,37 @@ mod tests {
                 reason,
                 reset_at_epoch_secs,
                 wait_secs,
+                ..
             } => Some((reason.clone(), *reset_at_epoch_secs, *wait_secs)),
             _ => None,
         })
+    }
+
+    /// `(kind, limit_percent, usage_percent)` of each `LLMRateLimited` message.
+    fn rate_limit_kinds(
+        msgs: &[Arc<crate::conversation::BroadcastMessage>],
+    ) -> Vec<(crate::conversation::RateLimitKind, Option<u8>, Option<u8>)> {
+        use crate::conversation::Message;
+        msgs.iter()
+            .filter_map(|m| match &m.msg {
+                Message::LLMRateLimited {
+                    kind,
+                    limit_percent,
+                    usage_percent,
+                    ..
+                } => Some((*kind, *limit_percent, *usage_percent)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A token usage limit wait for a reset `in_secs` seconds ahead.
+    fn token_limit_wait(limit_percent: u8, usage_percent: u8, in_secs: u64) -> UsageLimitWait {
+        UsageLimitWait {
+            limit_percent,
+            usage_percent,
+            reset_at: SystemTime::now() + Duration::from_secs(in_secs),
+        }
     }
 
     fn count_rate_limited(msgs: &[Arc<crate::conversation::BroadcastMessage>]) -> usize {
@@ -1990,6 +2140,517 @@ mod tests {
             .collect();
         assert_eq!(texts, vec!["first answer", "second answer"]);
 
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: no limit wait -> the request goes out, one cached check
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_absent_wait_sends_request() -> anyhow::Result<()> {
+        let dir = TestDir::new("conversation");
+        let mock = MockLlm::new(vec![successful_response("Sent")]);
+        let handle = mock.clone();
+
+        let msgs = drive_conversation_paused(mock, rate_limit_options(2), dir.path(), 1).await?;
+
+        assert_eq!(count_rate_limited(&msgs), 0);
+        assert_eq!(count_rate_limit_resumed(&msgs), 0);
+        assert!(
+            chunk_index(&msgs, "Sent").is_some(),
+            "the request must go out"
+        );
+        assert_eq!(
+            handle.limit_checks(),
+            vec![false],
+            "the first check reads the cached usage"
+        );
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: usage at the limit waits, then the request goes out
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_usage_at_the_limit_waits_then_succeeds() -> anyhow::Result<()> {
+        use crate::conversation::{Message, MessageEndStatus, RateLimitKind};
+        let dir = TestDir::new("conversation");
+        let wait = token_limit_wait(80, 80, 3600);
+        let reset_at = wait.reset_at;
+        // A limit wait is not gated by the retry budget.
+        let mock = MockLlm::new(vec![successful_response("Recovered")])
+            .with_usage_limit_waits(vec![Some(wait)]);
+        let handle = mock.clone();
+
+        let msgs = drive_conversation_paused(mock, rate_limit_options(0), dir.path(), 1).await?;
+
+        let (reason, reset_secs, wait_secs) =
+            first_rate_limited(&msgs).expect("expected LLMRateLimited");
+        assert_eq!(reason, "token usage 80% is at or above the limit 80%");
+        assert_eq!(reset_secs, epoch_secs(reset_at));
+        assert!(
+            (3601..=3603).contains(&wait_secs),
+            "unexpected wait_secs {wait_secs}"
+        );
+        assert_eq!(
+            rate_limit_kinds(&msgs),
+            vec![(RateLimitKind::TokenLimit, Some(80), Some(80))]
+        );
+        assert_eq!(count_rate_limited(&msgs), 1);
+        assert_eq!(count_rate_limit_resumed(&msgs), 1);
+        assert_eq!(count_retry(&msgs), 0, "a wait is not a backoff retry");
+        assert_eq!(
+            handle.limit_checks(),
+            vec![false, true],
+            "the re-check after the wait reads new usage"
+        );
+
+        let limited_idx = msgs
+            .iter()
+            .position(|m| matches!(&m.msg, Message::LLMRateLimited { .. }))
+            .expect("expected LLMRateLimited");
+        let resumed_idx = msgs
+            .iter()
+            .position(|m| matches!(&m.msg, Message::LLMRateLimitResumed {}))
+            .expect("expected LLMRateLimitResumed");
+        let recovered_idx = chunk_index(&msgs, "Recovered").expect("expected 'Recovered' chunk");
+        assert!(
+            limited_idx < resumed_idx && resumed_idx < recovered_idx,
+            "expected limited -> resumed -> recovered, got {limited_idx}, {resumed_idx}, {recovered_idx}"
+        );
+
+        let end = msgs
+            .iter()
+            .find(|m| matches!(&m.msg, Message::AssistantMessageEnd { .. }))
+            .expect("expected AssistantMessageEnd");
+        match &end.msg {
+            Message::AssistantMessageEnd { end_status, .. } => {
+                assert_eq!(*end_status, MessageEndStatus::Succeeded);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: usage above the limit waits
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_usage_above_the_limit_waits() -> anyhow::Result<()> {
+        use crate::conversation::RateLimitKind;
+        let dir = TestDir::new("conversation");
+        let wait = token_limit_wait(80, 85, 600);
+        let reset_at = wait.reset_at;
+        let mock = MockLlm::new(vec![successful_response("Recovered")])
+            .with_usage_limit_waits(vec![Some(wait)]);
+
+        let msgs = drive_conversation_paused(mock, rate_limit_options(2), dir.path(), 1).await?;
+
+        let (reason, reset_secs, _) = first_rate_limited(&msgs).expect("expected LLMRateLimited");
+        assert_eq!(reason, "token usage 85% is at or above the limit 80%");
+        assert_eq!(reset_secs, epoch_secs(reset_at));
+        assert_eq!(
+            rate_limit_kinds(&msgs),
+            vec![(RateLimitKind::TokenLimit, Some(80), Some(85))]
+        );
+        assert!(chunk_index(&msgs, "Recovered").is_some());
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: a re-check that is still over the limit waits again
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_recheck_still_over_the_limit_waits_again() -> anyhow::Result<()> {
+        let dir = TestDir::new("conversation");
+        let mock =
+            MockLlm::new(vec![successful_response("Recovered")]).with_usage_limit_waits(vec![
+                Some(token_limit_wait(80, 85, 600)),
+                Some(token_limit_wait(80, 90, 1200)),
+                None,
+            ]);
+        let handle = mock.clone();
+
+        let msgs = drive_conversation_paused(mock, rate_limit_options(2), dir.path(), 1).await?;
+
+        let reasons: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| match &m.msg {
+                crate::conversation::Message::LLMRateLimited { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                "token usage 85% is at or above the limit 80%".to_string(),
+                "token usage 90% is at or above the limit 80%".to_string(),
+            ]
+        );
+        assert_eq!(count_rate_limited(&msgs), 2);
+        assert_eq!(count_rate_limit_resumed(&msgs), 2);
+        assert_eq!(
+            handle.limit_checks(),
+            vec![false, true, true],
+            "every check after a wait reads new usage"
+        );
+        assert!(chunk_index(&msgs, "Recovered").is_some());
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: a limit wait spends no retry attempt
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_wait_spends_no_attempt() -> anyhow::Result<()> {
+        use crate::conversation::{Message, MessageEndStatus};
+        let dir = TestDir::new("conversation");
+        let mock = MockLlm::new(vec![
+            MockResponse::Events(vec![LLMEvent::Error("transient failure".to_string())]),
+            successful_response("Recovered"),
+        ])
+        .with_usage_limit_waits(vec![Some(token_limit_wait(80, 85, 60))]);
+        let handle = mock.clone();
+
+        let msgs = drive_conversation_paused(mock, rate_limit_options(1), dir.path(), 1).await?;
+
+        assert_eq!(count_rate_limited(&msgs), 1);
+        assert_eq!(count_rate_limit_resumed(&msgs), 1);
+        assert_eq!(
+            count_retry(&msgs),
+            1,
+            "the later transient failure still gets the retry budget"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                &m.msg,
+                Message::LLMRetry {
+                    attempt: 1,
+                    max_retries: 1,
+                    ..
+                }
+            )),
+            "expected the only retry attempt"
+        );
+        assert_eq!(
+            handle.limit_checks(),
+            vec![false, true, false],
+            "each attempt checks the limit, and only the re-check is fresh"
+        );
+        assert!(chunk_index(&msgs, "Recovered").is_some());
+
+        let end = msgs
+            .iter()
+            .find(|m| matches!(&m.msg, Message::AssistantMessageEnd { .. }))
+            .expect("expected AssistantMessageEnd");
+        match &end.msg {
+            Message::AssistantMessageEnd { end_status, .. } => {
+                assert_eq!(*end_status, MessageEndStatus::Succeeded);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: cancellation during a limit wait
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_cancel_during_wait_ends_cancelled() -> anyhow::Result<()> {
+        use crate::conversation::{BroadcastMessage, Message, MessageEndStatus, RateLimitKind};
+        let dir = TestDir::new("conversation");
+        let mock = MockLlm::new(vec![successful_response("Recovered")])
+            .with_usage_limit_waits(vec![Some(token_limit_wait(80, 85, 3600))]);
+
+        let permissions_file = dir.path().join("permissions.json");
+        std::fs::write(&permissions_file, "[]")?;
+        let manager = ConversationManager::new(permissions_file, None);
+        let (_conv_id, client) = manager.new_conversation_with_id(
+            "test-conv".to_string(),
+            Box::new(mock),
+            "test-model",
+            vec![],
+            rate_limit_options(2),
+            options(Some(dir.path().to_path_buf())),
+        )?;
+
+        let mut stream = client.subscribe();
+        client.send_chat("Hello").await?;
+
+        let mut messages: Vec<Arc<BroadcastMessage>> = Vec::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(30 * 24 * 3600));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                msg = stream.next() => {
+                    match msg {
+                        Some(Ok(m)) => {
+                            let is_limited = matches!(&m.msg, Message::LLMRateLimited { .. });
+                            let is_end = matches!(&m.msg, Message::AssistantMessageEnd { .. });
+                            messages.push(m);
+                            if is_limited {
+                                client.cancel();
+                            }
+                            if is_end {
+                                break;
+                            }
+                        }
+                        Some(Err(BroadcastStreamRecvError::Lagged(_))) => continue,
+                        None => break,
+                    }
+                }
+                _ = &mut deadline => break,
+            }
+        }
+
+        assert_eq!(
+            rate_limit_kinds(&messages),
+            vec![(RateLimitKind::TokenLimit, Some(80), Some(85))]
+        );
+        assert_eq!(
+            count_rate_limit_resumed(&messages),
+            0,
+            "a cancelled wait must not broadcast LLMRateLimitResumed"
+        );
+        assert_eq!(count_retry(&messages), 0);
+        assert_eq!(
+            chunk_index(&messages, "Recovered"),
+            None,
+            "no request may be issued after the cancel"
+        );
+
+        let end = messages
+            .iter()
+            .find(|m| matches!(&m.msg, Message::AssistantMessageEnd { .. }))
+            .expect("expected AssistantMessageEnd");
+        match &end.msg {
+            Message::AssistantMessageEnd { end_status, .. } => {
+                assert_eq!(*end_status, MessageEndStatus::Cancelled);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: cancellation during the usage limit lookup
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_cancel_during_lookup_ends_cancelled() -> anyhow::Result<()> {
+        use crate::conversation::{BroadcastMessage, Message, MessageEndStatus};
+        let dir = TestDir::new("conversation");
+        let mock =
+            MockLlm::new(vec![successful_response("Recovered")]).with_stalled_usage_limit_wait();
+        let handle = mock.clone();
+
+        let permissions_file = dir.path().join("permissions.json");
+        std::fs::write(&permissions_file, "[]")?;
+        let manager = ConversationManager::new(permissions_file, None);
+        let (_conv_id, client) = manager.new_conversation_with_id(
+            "test-conv".to_string(),
+            Box::new(mock),
+            "test-model",
+            vec![],
+            rate_limit_options(2),
+            options(Some(dir.path().to_path_buf())),
+        )?;
+
+        let mut stream = client.subscribe();
+        client.send_chat("Hello").await?;
+
+        let mut messages: Vec<Arc<BroadcastMessage>> = Vec::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(30 * 24 * 3600));
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                msg = stream.next() => {
+                    match msg {
+                        Some(Ok(m)) => {
+                            let is_start = matches!(&m.msg, Message::AssistantMessageStart { .. });
+                            let is_end = matches!(&m.msg, Message::AssistantMessageEnd { .. });
+                            messages.push(m);
+                            if is_start {
+                                client.cancel();
+                            }
+                            if is_end {
+                                break;
+                            }
+                        }
+                        Some(Err(BroadcastStreamRecvError::Lagged(_))) => continue,
+                        None => break,
+                    }
+                }
+                _ = &mut deadline => break,
+            }
+        }
+
+        assert_eq!(
+            handle.chat_calls(),
+            0,
+            "no request may be issued while the usage lookup is pending"
+        );
+        assert_eq!(
+            handle.limit_checks(),
+            vec![false],
+            "the first check reads the cached usage"
+        );
+
+        let end = messages
+            .iter()
+            .find(|m| matches!(&m.msg, Message::AssistantMessageEnd { .. }))
+            .expect("expected AssistantMessageEnd");
+        match &end.msg {
+            Message::AssistantMessageEnd { end_status, .. } => {
+                assert_eq!(*end_status, MessageEndStatus::Cancelled);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: a limit change ends the wait and the new limit allows the request
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_wait_ends_when_the_limit_changes() -> anyhow::Result<()> {
+        use crate::conversation::{Message, MessageEndStatus, RateLimitKind};
+        let dir = TestDir::new("conversation");
+        let mock = MockLlm::new(vec![successful_response("Recovered")])
+            .with_usage_limit_waits(vec![Some(token_limit_wait(80, 85, 3600)), None]);
+        let handle = mock.clone();
+        let react_handle = mock.clone();
+
+        let msgs = drive_conversation_reacting(mock, rate_limit_options(2), dir.path(), |msg| {
+            if matches!(msg, Message::LLMRateLimited { .. }) {
+                react_handle.notify_limit_change();
+            }
+        })
+        .await?;
+
+        assert_eq!(
+            rate_limit_kinds(&msgs),
+            vec![(RateLimitKind::TokenLimit, Some(80), Some(85))],
+            "the wait starts with the scripted limit"
+        );
+        assert_eq!(
+            count_rate_limit_resumed(&msgs),
+            1,
+            "the limit change ends the wait and broadcasts the resumed event once"
+        );
+        assert!(
+            chunk_index(&msgs, "Recovered").is_some(),
+            "the request goes out once the new limit allows it"
+        );
+        assert_eq!(
+            handle.limit_checks(),
+            vec![false, false],
+            "the re-check after a limit change reuses the cached usage snapshot"
+        );
+
+        let end = msgs
+            .iter()
+            .find(|m| matches!(&m.msg, Message::AssistantMessageEnd { .. }))
+            .expect("expected AssistantMessageEnd");
+        match &end.msg {
+            Message::AssistantMessageEnd { end_status, .. } => {
+                assert_eq!(*end_status, MessageEndStatus::Succeeded);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: a limit change to a limit that still blocks waits again
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn token_limit_new_limit_that_still_blocks_waits_again() -> anyhow::Result<()> {
+        use crate::conversation::{Message, RateLimitKind};
+        let dir = TestDir::new("conversation");
+        let mock =
+            MockLlm::new(vec![successful_response("Recovered")]).with_usage_limit_waits(vec![
+                Some(token_limit_wait(80, 85, 3600)),
+                Some(token_limit_wait(90, 95, 7200)),
+                None,
+            ]);
+        let handle = mock.clone();
+        let react_handle = mock.clone();
+
+        let msgs = drive_conversation_reacting(mock, rate_limit_options(2), dir.path(), |msg| {
+            if matches!(msg, Message::LLMRateLimited { .. }) {
+                react_handle.notify_limit_change();
+            }
+        })
+        .await?;
+
+        let reasons: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| match &m.msg {
+                Message::LLMRateLimited { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                "token usage 85% is at or above the limit 80%".to_string(),
+                "token usage 95% is at or above the limit 90%".to_string(),
+            ]
+        );
+        assert_eq!(
+            rate_limit_kinds(&msgs),
+            vec![
+                (RateLimitKind::TokenLimit, Some(80), Some(85)),
+                (RateLimitKind::TokenLimit, Some(90), Some(95)),
+            ]
+        );
+        assert_eq!(count_rate_limited(&msgs), 2);
+        assert_eq!(count_rate_limit_resumed(&msgs), 2);
+        assert_eq!(
+            handle.limit_checks(),
+            vec![false, false, false],
+            "the re-check of each new limit reuses the cached usage snapshot"
+        );
+        assert!(chunk_index(&msgs, "Recovered").is_some());
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // Test: a limit change does not shorten a provider rate-limit wait
+    // ----------------------------------------------------------------
+    #[tokio::test(start_paused = true)]
+    async fn provider_rate_limit_wait_ignores_a_limit_change() -> anyhow::Result<()> {
+        use crate::conversation::{Message, RateLimitKind};
+        let dir = TestDir::new("conversation");
+        let reset_at = SystemTime::now() + Duration::from_secs(3);
+        let mock = MockLlm::new(vec![
+            rate_limited_response("rate limited by provider", Some(reset_at)),
+            successful_response("Recovered"),
+        ]);
+        let react_handle = mock.clone();
+        let started = tokio::time::Instant::now();
+
+        let msgs = drive_conversation_reacting(mock, rate_limit_options(2), dir.path(), |msg| {
+            if matches!(msg, Message::LLMRateLimited { .. }) {
+                react_handle.notify_limit_change();
+            }
+        })
+        .await?;
+
+        assert_eq!(
+            rate_limit_kinds(&msgs),
+            vec![(RateLimitKind::Provider, None, None)],
+            "a limit change adds no token-limit wait"
+        );
+        assert_eq!(count_rate_limited(&msgs), 1);
+        assert_eq!(count_rate_limit_resumed(&msgs), 1);
+        assert!(chunk_index(&msgs, "Recovered").is_some());
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "the provider wait ends at its reset, not at the limit change"
+        );
         Ok(())
     }
 

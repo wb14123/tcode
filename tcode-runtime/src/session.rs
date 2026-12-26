@@ -692,6 +692,11 @@ impl Session {
         self.session_dir.join("effort.txt")
     }
 
+    /// Path for the session token usage limit file (written by server, read by nvim)
+    pub fn token_limit_file(&self) -> PathBuf {
+        self.session_dir.join("token_limit.txt")
+    }
+
     /// Path for the socket file
     pub fn socket_path(&self) -> PathBuf {
         self.session_dir.join("server.sock")

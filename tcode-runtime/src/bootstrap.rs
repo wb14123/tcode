@@ -101,7 +101,8 @@ impl RuntimeSettings {
             RuntimeProbeStatus::NoSocket | RuntimeProbeStatus::NoListener => {}
         }
 
-        let (llm, model, token_manager) = create_llm(&self.config, self.profile.as_deref()).await?;
+        let (llm, model, session_usage, token_limit) =
+            create_llm(&self.config, self.profile.as_deref()).await?;
         let mut chat_options = build_chat_options(&self.config);
         if let Some(ref effort) = self.config.reasoning_effort {
             chat_options.reasoning_effort = Some(effort.clone());
@@ -119,7 +120,8 @@ impl RuntimeSettings {
             chat_options,
             self.config.max_subagent_depth.unwrap_or(10),
             self.config.subagent_model_selection.unwrap_or(false),
-            token_manager,
+            session_usage,
+            token_limit,
             self.container_config.clone(),
             ServerRuntimeOptions {
                 owner_kind,
@@ -415,10 +417,18 @@ pub fn build_chat_options(config: &TcodeConfig) -> ChatOptions {
     }
 }
 
+/// The LLM and the OAuth state that one provider setup produces.
+struct LlmSetup {
+    llm: Box<dyn LLM>,
+    session_usage: Option<auth::SessionUsage>,
+    token_limit: Option<auth::TokenLimit>,
+}
+
 type CreateLlmResult = (
     Box<dyn LLM>,
     String,
-    Option<Arc<dyn auth::OAuthTokenManager>>,
+    Option<auth::SessionUsage>,
+    Option<auth::TokenLimit>,
 );
 
 pub async fn create_llm(config: &TcodeConfig, profile: Option<&str>) -> Result<CreateLlmResult> {
@@ -441,115 +451,141 @@ pub async fn create_llm(config: &TcodeConfig, profile: Option<&str>) -> Result<C
         .clone()
         .unwrap_or_else(|| DEFAULT_IMAGE_MODEL.to_string());
 
-    let (llm, token_manager): (Box<dyn LLM>, Option<Arc<dyn auth::OAuthTokenManager>>) =
-        match provider {
-            Provider::Claude => {
-                let base_url = config
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| provider.default_base_url().to_string());
-                let api_key = get_api_key(config, provider);
-                let mut llm = Claude::with_base_url(&api_key, &base_url);
-                if let Some(timeout) = config.connect_timeout_secs {
-                    llm = llm.with_connect_timeout(timeout);
-                }
-                (Box::new(llm), None)
+    let LlmSetup {
+        llm,
+        session_usage,
+        token_limit,
+    } = match provider {
+        Provider::Claude => {
+            let base_url = config
+                .base_url
+                .clone()
+                .unwrap_or_else(|| provider.default_base_url().to_string());
+            let api_key = get_api_key(config, provider);
+            let mut llm = Claude::with_base_url(&api_key, &base_url);
+            if let Some(timeout) = config.connect_timeout_secs {
+                llm = llm.with_connect_timeout(timeout);
             }
-            Provider::ClaudeOauth => {
-                let base_url = config
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| provider.default_base_url().to_string());
-                let manager = auth::claude::TokenManager::load(profile).ok_or_else(|| {
-                    let auth_command = auth_command_for_profile(profile, "claude-auth");
-                    let storage_path = auth::claude::TokenManager::storage_path(profile);
-                    anyhow!(
-                        "No Claude OAuth tokens found at {}. Run `{}` to authenticate.",
-                        storage_path.display(),
-                        auth_command
-                    )
-                })?;
-                let token_manager: Arc<dyn auth::OAuthTokenManager> = Arc::new(manager);
-                let mut llm = Claude::with_token_provider(
-                    auth::SharedTokenProvider::new(Arc::clone(&token_manager)),
-                    &base_url,
+            LlmSetup {
+                llm: Box::new(llm),
+                session_usage: None,
+                token_limit: None,
+            }
+        }
+        Provider::ClaudeOauth => {
+            let base_url = config
+                .base_url
+                .clone()
+                .unwrap_or_else(|| provider.default_base_url().to_string());
+            let manager = auth::claude::TokenManager::load(profile).ok_or_else(|| {
+                let auth_command = auth_command_for_profile(profile, "claude-auth");
+                let storage_path = auth::claude::TokenManager::storage_path(profile);
+                anyhow!(
+                    "No Claude OAuth tokens found at {}. Run `{}` to authenticate.",
+                    storage_path.display(),
+                    auth_command
                 )
-                .with_rate_limit_reset_source(auth::rate_limit_reset_source(Arc::clone(
-                    &token_manager,
-                )));
-                if let Some(timeout) = config.connect_timeout_secs {
-                    llm = llm.with_connect_timeout(timeout);
-                }
-                (Box::new(llm), Some(token_manager))
+            })?;
+            let token_manager: Arc<dyn auth::OAuthTokenManager> = Arc::new(manager);
+            let session_usage = auth::SessionUsage::new(Arc::clone(&token_manager));
+            let (rate_limit_source, token_limit) = session_usage.rate_limit_source_with_limit();
+            let mut llm = Claude::with_token_provider(
+                auth::SharedTokenProvider::new(Arc::clone(&token_manager)),
+                &base_url,
+            )
+            .with_rate_limit_reset_source(rate_limit_source);
+            if let Some(timeout) = config.connect_timeout_secs {
+                llm = llm.with_connect_timeout(timeout);
             }
-            Provider::OpenAi => {
-                let base_url = config
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| provider.default_base_url().to_string());
-                let api_key = get_api_key(config, provider);
-                let mut llm = OpenAI::with_base_url(&api_key, &base_url)
-                    .with_image_model(image_model.clone());
-                if let Some(timeout) = config.connect_timeout_secs {
-                    llm = llm.with_connect_timeout(timeout);
-                }
-                (Box::new(llm), None)
+            LlmSetup {
+                llm: Box::new(llm),
+                session_usage: Some(session_usage),
+                token_limit: Some(token_limit),
             }
-            Provider::OpenAiOauth => {
-                let base_url = config
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| provider.default_base_url().to_string());
-                let manager = auth::openai::TokenManager::load(profile).ok_or_else(|| {
-                    let auth_command = auth_command_for_profile(profile, "openai-auth");
-                    let storage_path = auth::openai::TokenManager::storage_path(profile);
-                    anyhow!(
-                        "No OpenAI OAuth tokens found at {}. Run `{}` to authenticate.",
-                        storage_path.display(),
-                        auth_command
-                    )
-                })?;
-                let account_id = manager
-                    .tokens()
-                    .try_read()
-                    .ok()
-                    .and_then(|t| t.account_id.clone());
-                let token_manager: Arc<dyn auth::OAuthTokenManager> = Arc::new(manager);
-                let mut llm = OpenAI::with_token_provider(
-                    auth::SharedTokenProvider::new(Arc::clone(&token_manager)),
-                    &base_url,
+        }
+        Provider::OpenAi => {
+            let base_url = config
+                .base_url
+                .clone()
+                .unwrap_or_else(|| provider.default_base_url().to_string());
+            let api_key = get_api_key(config, provider);
+            let mut llm =
+                OpenAI::with_base_url(&api_key, &base_url).with_image_model(image_model.clone());
+            if let Some(timeout) = config.connect_timeout_secs {
+                llm = llm.with_connect_timeout(timeout);
+            }
+            LlmSetup {
+                llm: Box::new(llm),
+                session_usage: None,
+                token_limit: None,
+            }
+        }
+        Provider::OpenAiOauth => {
+            let base_url = config
+                .base_url
+                .clone()
+                .unwrap_or_else(|| provider.default_base_url().to_string());
+            let manager = auth::openai::TokenManager::load(profile).ok_or_else(|| {
+                let auth_command = auth_command_for_profile(profile, "openai-auth");
+                let storage_path = auth::openai::TokenManager::storage_path(profile);
+                anyhow!(
+                    "No OpenAI OAuth tokens found at {}. Run `{}` to authenticate.",
+                    storage_path.display(),
+                    auth_command
                 )
-                .with_account_id(account_id)
-                .with_image_model(image_model.clone())
-                .with_rate_limit_reset_source(auth::rate_limit_reset_source(Arc::clone(
-                    &token_manager,
-                )));
-                if let Some(timeout) = config.connect_timeout_secs {
-                    llm = llm.with_connect_timeout(timeout);
-                }
-                (Box::new(llm), Some(token_manager))
+            })?;
+            let account_id = manager
+                .tokens()
+                .try_read()
+                .ok()
+                .and_then(|t| t.account_id.clone());
+            let token_manager: Arc<dyn auth::OAuthTokenManager> = Arc::new(manager);
+            let session_usage = auth::SessionUsage::new(Arc::clone(&token_manager));
+            let (rate_limit_source, token_limit) = session_usage.rate_limit_source_with_limit();
+            let mut llm = OpenAI::with_token_provider(
+                auth::SharedTokenProvider::new(Arc::clone(&token_manager)),
+                &base_url,
+            )
+            .with_account_id(account_id)
+            .with_image_model(image_model.clone())
+            .with_rate_limit_reset_source(rate_limit_source);
+            if let Some(timeout) = config.connect_timeout_secs {
+                llm = llm.with_connect_timeout(timeout);
             }
-            Provider::OpenRouter => {
-                let base_url = config
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| provider.default_base_url().to_string());
-                let api_key = get_api_key(config, provider);
-                let mut llm = OpenRouter::with_base_url(&api_key, &base_url);
-                if let Some(timeout) = config.connect_timeout_secs {
-                    llm = llm.with_connect_timeout(timeout);
-                }
-                (Box::new(llm), None)
+            LlmSetup {
+                llm: Box::new(llm),
+                session_usage: Some(session_usage),
+                token_limit: Some(token_limit),
             }
-            Provider::Bedrock => {
-                let region = resolve_aws_region(config);
-                let llm =
-                    Box::new(Bedrock::new(&region, &model, config.bedrock_endpoint.clone()).await?);
-                (llm, None)
+        }
+        Provider::OpenRouter => {
+            let base_url = config
+                .base_url
+                .clone()
+                .unwrap_or_else(|| provider.default_base_url().to_string());
+            let api_key = get_api_key(config, provider);
+            let mut llm = OpenRouter::with_base_url(&api_key, &base_url);
+            if let Some(timeout) = config.connect_timeout_secs {
+                llm = llm.with_connect_timeout(timeout);
             }
-        };
+            LlmSetup {
+                llm: Box::new(llm),
+                session_usage: None,
+                token_limit: None,
+            }
+        }
+        Provider::Bedrock => {
+            let region = resolve_aws_region(config);
+            let llm = Bedrock::new(&region, &model, config.bedrock_endpoint.clone()).await?;
+            LlmSetup {
+                llm: Box::new(llm),
+                session_usage: None,
+                token_limit: None,
+            }
+        }
+    };
 
-    Ok((llm, model, token_manager))
+    Ok((llm, model, session_usage, token_limit))
 }
 
 fn resolve_aws_region(config: &TcodeConfig) -> String {

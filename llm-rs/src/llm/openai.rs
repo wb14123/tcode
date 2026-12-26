@@ -27,7 +27,7 @@ use super::sse;
 use super::token::{RequestError, renew_after_unauthorized, send_with_token_renewal};
 use super::{
     ChatOptions, GetTokenFn, LLM, LLMEvent, LLMMessage, ModelInfo, RateLimitResetSource,
-    RenewTokenFn, StopReason, TokenProvider, ToolCall,
+    RenewTokenFn, StopReason, TokenProvider, ToolCall, UsageLimitWait,
 };
 use crate::tool::Tool;
 use crate::tool::normalize_schema;
@@ -646,6 +646,23 @@ impl LLM for OpenAI {
 
     fn supports_rate_limit_wait(&self) -> bool {
         self.use_oauth
+    }
+
+    fn usage_limit_wait(
+        &self,
+        fresh: bool,
+    ) -> Pin<Box<dyn Future<Output = Option<UsageLimitWait>> + Send>> {
+        match self.rate_limit_reset_source.as_ref() {
+            Some(source) => source.usage_limit_wait(fresh),
+            None => Box::pin(async { None }),
+        }
+    }
+
+    fn limit_changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        match self.rate_limit_reset_source.as_ref() {
+            Some(source) => source.limit_changed(),
+            None => Box::pin(std::future::pending()),
+        }
     }
 
     fn available_models(&self) -> Vec<ModelInfo> {

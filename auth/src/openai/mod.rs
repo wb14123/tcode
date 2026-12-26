@@ -188,9 +188,15 @@ impl crate::OAuthTokenManager for TokenManager {
         Ok(Some(usage::to_rate_limit_snapshot(&usage)))
     }
 
-    async fn fetch_formatted_usage(&self) -> anyhow::Result<Option<String>> {
-        let snapshot = self.fetch_rate_limit_snapshot().await?;
-        Ok(snapshot.as_ref().map(usage::format_usage))
+    fn format_usage(&self, snapshot: &crate::RateLimitSnapshot) -> String {
+        usage::format_usage(snapshot)
+    }
+
+    fn usage_window<'a>(
+        &self,
+        snapshot: &'a crate::RateLimitSnapshot,
+    ) -> Option<&'a crate::RateLimitWindow> {
+        usage::usage_window(snapshot)
     }
 }
 

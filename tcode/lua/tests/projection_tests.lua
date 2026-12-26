@@ -541,6 +541,33 @@ test('rate_limited: day-scale waits render days and hours', function()
   expect_rows(rows(604800), { '► [Rate limited; retrying at ' .. ts .. ' (in 7d 0h) -- limit]' }, 'exactly seven days')
 end)
 
+test('rate_limited: a token-limit wait shows the limit and the usage, no reason row', function()
+  local ts = os.date('%Y-%m-%d %H:%M', 1700000000)
+  local el = {
+    type = 'rate_limited',
+    reason = 'token usage 85% is at or above the limit 80%\nmore detail',
+    reset_at_epoch_secs = 1700000000, wait_secs = 7980,
+    kind = 'token_limit', limit_percent = 80, usage_percent = 85,
+  }
+  expect_rows(proj(el),
+    { '► [Token limit 80% reached (usage 85%); retrying at ' .. ts .. ' (in 2h 13m)]' },
+    'token limit row')
+end)
+
+test('rate_limited: a token-limit wait with a missing value falls back to the provider label', function()
+  local ts = os.date('%Y-%m-%d %H:%M', 1700000000)
+  expect_rows(proj({
+    type = 'rate_limited', reason = 'limit',
+    reset_at_epoch_secs = 1700000000, wait_secs = 7980,
+    kind = 'token_limit', limit_percent = 80,
+  }), { '► [Rate limited; retrying at ' .. ts .. ' (in 2h 13m) -- limit]' }, 'usage missing')
+  expect_rows(proj({
+    type = 'rate_limited', reason = 'limit',
+    reset_at_epoch_secs = 1700000000, wait_secs = 7980,
+    kind = 'token_limit', usage_percent = 85,
+  }), { '► [Rate limited; retrying at ' .. ts .. ' (in 2h 13m) -- limit]' }, 'limit missing')
+end)
+
 -- ------------------------------------------------------------------ end_info / end_marker
 
 test('end_info: token line without cache read', function()

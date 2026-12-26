@@ -19,7 +19,7 @@ mod token_refresh_tests;
 #[cfg(test)]
 mod token_storage_tests;
 
-pub use rate_limit_source::rate_limit_reset_source;
+pub use rate_limit_source::SessionUsage;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use tokio::sync::{RwLock, RwLockWriteGuard};
+use tokio::sync::{RwLock, RwLockWriteGuard, watch};
 
 /// OAuth providers with file-backed token storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -676,6 +676,74 @@ impl RateLimitSnapshot {
     }
 }
 
+/// Round a window utilisation to a whole percentage in the 0 to 100 range.
+///
+/// The usage text and the token limit check both use this value, so the
+/// percentage shown and the percentage compared with the limit agree.
+pub(crate) fn rounded_percent(utilization: f64) -> u8 {
+    if utilization.is_nan() {
+        return 0;
+    }
+    utilization.round().clamp(0.0, 100.0) as u8
+}
+
+// ---------------------------------------------------------------------------
+// Session token usage limit
+// ---------------------------------------------------------------------------
+
+/// Shared handle to the session token usage limit, in percent.
+///
+/// The server sets the limit, the rate-limit source reads it before each LLM
+/// request, and every subagent shares the value through its clone of the
+/// source. All clones of a handle point at the same value. A changed limit
+/// wakes a running token-limit wait and applies to the next request.
+#[derive(Clone)]
+pub struct TokenLimit {
+    /// Limit percentage, `None` when no limit is set.
+    percent: Arc<watch::Sender<Option<u8>>>,
+}
+
+impl Default for TokenLimit {
+    fn default() -> Self {
+        Self {
+            percent: Arc::new(watch::channel(None).0),
+        }
+    }
+}
+
+impl TokenLimit {
+    /// Store the limit percentage, or `None` to clear the limit.
+    ///
+    /// The valid range is 1 to 100. A limit of `0` clears the limit, the same
+    /// as `None`, and a value above 100 is ignored. Setting the limit that is
+    /// already stored wakes no waiter.
+    pub fn set(&self, limit: Option<u8>) {
+        let limit = match limit {
+            Some(percent) if percent > 100 => return,
+            Some(0) | None => None,
+            Some(percent) => Some(percent),
+        };
+        self.percent.send_if_modified(|current| {
+            if *current == limit {
+                false
+            } else {
+                *current = limit;
+                true
+            }
+        });
+    }
+
+    /// The limit percentage, or `None` when no limit is set.
+    pub fn get(&self) -> Option<u8> {
+        *self.percent.borrow()
+    }
+
+    /// The limit changes: yields every change of the limit from now on.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<u8>> {
+        self.percent.subscribe()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OAuthTokenManager trait
 // ---------------------------------------------------------------------------
@@ -694,10 +762,16 @@ pub trait OAuthTokenManager: llm_rs::llm::TokenProvider + Send + Sync {
     /// Returns `Ok(None)` if the provider exposes no usage data.
     async fn fetch_rate_limit_snapshot(&self) -> Result<Option<RateLimitSnapshot>>;
 
-    /// Fetch usage data and format it as a human-readable one-line summary.
+    /// The one-line usage text for the status line.
+    fn format_usage(&self, snapshot: &RateLimitSnapshot) -> String;
+
+    /// The window that represents the session usage: `"5h"` for Claude and
+    /// `"primary"` for OpenAI.
     ///
-    /// Returns `Ok(None)` if usage data is unavailable.
-    async fn fetch_formatted_usage(&self) -> Result<Option<String>>;
+    /// The usage text and the session token usage limit both read this window,
+    /// so the percentage reported and the percentage compared to the limit
+    /// agree.
+    fn usage_window<'a>(&self, snapshot: &'a RateLimitSnapshot) -> Option<&'a RateLimitWindow>;
 }
 
 /// [`llm_rs::llm::TokenProvider`] over a token manager shared with the caller.

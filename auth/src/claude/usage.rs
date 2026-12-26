@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{RateLimitSnapshot, RateLimitWindow};
 
+/// The window that represents the session usage.
+const USAGE_WINDOW: &str = "5h";
+
 /// Top-level response from `GET /api/oauth/usage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionUsage {
@@ -101,11 +104,17 @@ fn parse_resets_at(resets_at: &str) -> Option<DateTime<Utc>> {
         .map(|reset_at| reset_at.with_timezone(&Utc))
 }
 
+/// The window that represents the session usage, or `None` when the snapshot
+/// reports no such window.
+pub fn usage_window(snapshot: &RateLimitSnapshot) -> Option<&RateLimitWindow> {
+    snapshot.window(USAGE_WINDOW)
+}
+
 /// Format a [`RateLimitSnapshot`] into a human-readable one-line summary.
 ///
 /// Shows the 5-hour window utilisation percentage and time until reset.
 pub fn format_usage(snapshot: &RateLimitSnapshot) -> String {
-    let Some(window) = snapshot.window("5h") else {
+    let Some(window) = usage_window(snapshot) else {
         return "no usage data".to_string();
     };
 
@@ -115,7 +124,7 @@ pub fn format_usage(snapshot: &RateLimitSnapshot) -> String {
         .unwrap_or_else(|| "unknown".to_string());
     format!(
         "{}% used, resets in {}",
-        window.utilization.round() as i64,
+        crate::rounded_percent(window.utilization),
         reset_str
     )
 }

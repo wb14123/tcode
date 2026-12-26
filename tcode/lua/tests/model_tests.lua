@@ -927,6 +927,40 @@ test('LLMRateLimited: attaches to the assistant message the retry streams into',
   check(el2.attach_to == nil, 'untagged when the tail is not an assistant message')
 end)
 
+test('LLMRateLimited: consecutive wait rows attach to the same assistant message', function()
+  local m = T.reset_model()
+  local am = T.apply(m, { AssistantMessageStart = {} }).added[1]
+  local first = T.apply(m, { LLMRateLimited = { reason = 'one' } }).added[1]
+  local second = T.apply(m, { LLMRateLimited = { reason = 'two' } }).added[1]
+  check(first.attach_to == am.id, 'the first wait row attaches to the am')
+  check(second.attach_to == am.id, 'the second wait row attaches to the same am')
+
+  local m2 = T.reset_model()
+  local am2 = T.apply(m2, { AssistantMessageStart = {} }).added[1]
+  T.apply(m2, { LLMRateLimited = { reason = 'one' } })
+  local thinking = T.apply(m2, { AssistantThinkingChunk = { content = 'hmm' } }).added[1]
+  check(thinking.attach_to == am2.id, 'a thinking block after a wait row attaches to the am')
+end)
+
+test('LLMRateLimited: a token-limit wait keeps its kind and percentages', function()
+  local m = T.reset_model()
+  T.apply(m, { AssistantMessageStart = {} })
+  local el = T.apply(m, { LLMRateLimited = {
+    reason = 'token usage 85% is at or above the limit 80%',
+    reset_at_epoch_secs = 1700000000, wait_secs = 7980,
+    kind = 'token_limit', limit_percent = 80, usage_percent = 85,
+  } }).added[1]
+  check(el.kind == 'token_limit', 'rate_limited kind')
+  check(el.limit_percent == 80 and el.usage_percent == 85, 'rate_limited percentages')
+
+  local m2 = T.reset_model()
+  local provider = T.apply(m2, { LLMRateLimited = {
+    reason = 'usage limit reached', reset_at_epoch_secs = 1, wait_secs = 2,
+  } }).added[1]
+  check(provider.kind == nil and provider.limit_percent == nil and provider.usage_percent == nil,
+    'a provider wait carries no kind and no percentages')
+end)
+
 -- ------------------------------------------------------------ no-op variants
 
 test('no-ops: UserRequestEnd, PermissionUpdated, AssistantMediaGenerating, unknown', function()

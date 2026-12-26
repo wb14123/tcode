@@ -11,7 +11,7 @@ use fs2::FileExt;
 use futures::{SinkExt, Stream, StreamExt};
 use llm_rs::conversation::{
     BroadcastMessage, ConversationClient, ConversationManager, ConversationOptions,
-    ConversationState, Message, MessageEndStatus, UniqueId, UniqueIdGenerator,
+    ConversationState, Message, MessageEndStatus, RateLimitKind, UniqueId, UniqueIdGenerator,
     create_continue_subagent_tool, create_subagent_tool, format_subagent_result,
 };
 use llm_rs::llm::{ChatOptions, LLM};
@@ -462,6 +462,7 @@ pub struct Server {
     status_file: PathBuf,
     usage_file: PathBuf,
     effort_file: PathBuf,
+    token_limit_file: PathBuf,
     session_dir: PathBuf,
     conversation_state_file: PathBuf,
     llm: Box<dyn LLM>,
@@ -469,49 +470,15 @@ pub struct Server {
     chat_options: ChatOptions,
     max_subagent_depth: usize,
     subagent_model_selection: bool,
-    token_manager: Option<Arc<dyn auth::OAuthTokenManager>>,
+    session_usage: Option<auth::SessionUsage>,
+    token_limit: Option<auth::TokenLimit>,
+    token_limit_lock: Arc<tokio::sync::Mutex<()>>,
     container_config: Option<ContainerConfig>,
     runtime_options: ServerRuntimeOptions,
     supports_media: bool,
 }
 
 impl Server {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        socket_path: PathBuf,
-        display_file: PathBuf,
-        status_file: PathBuf,
-        usage_file: PathBuf,
-        session_dir: PathBuf,
-        conversation_state_file: PathBuf,
-        llm: Box<dyn LLM>,
-        model: String,
-        chat_options: ChatOptions,
-        max_subagent_depth: usize,
-        subagent_model_selection: bool,
-        token_manager: Option<Arc<dyn auth::OAuthTokenManager>>,
-        container_config: Option<ContainerConfig>,
-    ) -> Self {
-        Self::new_with_runtime_options(
-            socket_path,
-            display_file,
-            status_file,
-            usage_file,
-            session_dir.join("effort.txt"),
-            session_dir,
-            conversation_state_file,
-            llm,
-            model,
-            chat_options,
-            max_subagent_depth,
-            subagent_model_selection,
-            token_manager,
-            container_config,
-            ServerRuntimeOptions::default(),
-            false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_runtime_options(
         socket_path: PathBuf,
@@ -526,17 +493,20 @@ impl Server {
         chat_options: ChatOptions,
         max_subagent_depth: usize,
         subagent_model_selection: bool,
-        token_manager: Option<Arc<dyn auth::OAuthTokenManager>>,
+        session_usage: Option<auth::SessionUsage>,
+        token_limit: Option<auth::TokenLimit>,
         container_config: Option<ContainerConfig>,
         runtime_options: ServerRuntimeOptions,
         supports_media: bool,
     ) -> Self {
+        let token_limit_file = session_dir.join("token_limit.txt");
         Self {
             socket_path,
             display_file,
             status_file,
             usage_file,
             effort_file,
+            token_limit_file,
             session_dir,
             conversation_state_file,
             llm,
@@ -544,7 +514,9 @@ impl Server {
             chat_options,
             max_subagent_depth,
             subagent_model_selection,
-            token_manager,
+            session_usage,
+            token_limit,
+            token_limit_lock: Arc::new(tokio::sync::Mutex::new(())),
             container_config,
             runtime_options,
             supports_media,
@@ -608,8 +580,22 @@ impl Server {
             tracing::warn!(session_dir = ?self.session_dir, %error, "Failed to remove previous live session link");
         }
 
-        let token_manager = self.token_manager.clone();
+        // The token limit lives in this process only. Clear the file of a
+        // previous run before the display can read it.
+        tokio::fs::write(&self.token_limit_file, "")
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to clear stale token limit file {:?}",
+                    self.token_limit_file
+                )
+            })?;
+
+        let session_usage = self.session_usage.clone();
         let usage_file = self.usage_file.clone();
+        let token_limit = self.token_limit.clone();
+        let token_limit_file = self.token_limit_file.clone();
+        let token_limit_lock = Arc::clone(&self.token_limit_lock);
         let owner_kind = self.runtime_options.owner_kind;
         let session_mode = self.runtime_options.session_mode;
         let owner_shutdown_token = self.runtime_options.owner_shutdown_token.clone();
@@ -1071,19 +1057,19 @@ impl Server {
         }
 
         // Periodic usage polling (OAuth only, every 5 min)
-        if let Some(ref tm) = token_manager {
-            let tm = Arc::clone(tm);
+        if let Some(ref usage) = session_usage {
+            let usage = usage.clone();
             let uf = usage_file.clone();
             let mut usage_rx = shutdown_tx.subscribe();
             tokio::spawn(async move {
                 // Initial fetch
-                write_usage_file(tm.as_ref(), &uf).await;
+                write_usage_file(&usage, &uf).await;
                 loop {
                     tokio::select! {
                         biased;
                         _ = usage_rx.recv() => break,
                         _ = tokio::time::sleep(tokio::time::Duration::from_secs(300)) => {
-                            write_usage_file(tm.as_ref(), &uf).await;
+                            write_usage_file(&usage, &uf).await;
                         }
                     }
                 }
@@ -1131,6 +1117,9 @@ impl Server {
                         owner_shutdown_token: owner_shutdown_token.clone(),
                         runtime_id: runtime_id.clone(),
                         session_dir: self.session_dir.clone(),
+                        token_limit: token_limit.clone(),
+                        token_limit_file: token_limit_file.clone(),
+                        token_limit_lock: Arc::clone(&token_limit_lock),
                     };
                     tokio::spawn(handle_client(stream, context));
                 }
@@ -1196,19 +1185,16 @@ pub(crate) async fn grant_dev_null_default_permissions(
     Ok(())
 }
 
-/// Fetch subscription usage and write a human-readable summary to the usage file.
-async fn write_usage_file(tm: &dyn auth::OAuthTokenManager, usage_file: &Path) {
-    let result: Result<()> = async {
-        if let Some(text) = tm.fetch_formatted_usage().await? {
-            tokio::fs::write(usage_file, &text)
-                .await
-                .context("Failed to write usage file")?;
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(e) = result {
-        tracing::warn!("Failed to update usage file: {}", e);
+/// Write the cached subscription usage text to the usage file.
+async fn write_usage_file(usage: &auth::SessionUsage, usage_file: &Path) {
+    let Some(text) = usage.formatted_usage().await else {
+        return;
+    };
+    if let Err(error) = tokio::fs::write(usage_file, &text)
+        .await
+        .context("Failed to write usage file")
+    {
+        tracing::warn!(%error, "Failed to update usage file");
     }
 }
 
@@ -1307,6 +1293,28 @@ fn spawn_conversation_saved_index(base: PathBuf, session_id: String, id: UniqueI
         }
     });
     std::mem::drop(handle);
+}
+
+/// Status file text for a rate limit wait. `None` when the reset timestamp is
+/// out of range, so the caller keeps the current status text.
+pub(crate) fn rate_limit_status_text(
+    reset_at_epoch_secs: i64,
+    kind: RateLimitKind,
+    limit_percent: Option<u8>,
+) -> Option<String> {
+    let reset_at =
+        chrono::DateTime::from_timestamp(reset_at_epoch_secs, 0)?.with_timezone(&chrono::Local);
+    let retry_at = reset_at.format("%Y-%m-%d %H:%M");
+    Some(match (kind, limit_percent) {
+        (RateLimitKind::TokenLimit, Some(limit)) => {
+            format!("Token limit {limit}% reached; retrying at {retry_at}")
+        }
+        (RateLimitKind::TokenLimit, None) => {
+            tracing::warn!("token limit wait reported without a limit percentage");
+            format!("Rate limited; retrying at {retry_at}")
+        }
+        (RateLimitKind::Provider, _) => format!("Rate limited; retrying at {retry_at}"),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1903,18 +1911,15 @@ fn run_event_writer(
 
                 Message::LLMRateLimited {
                     reset_at_epoch_secs,
+                    kind,
+                    limit_percent,
                     ..
                 } => {
                     append_event(&display_file, &event)
                         .await
                         .context("Failed to append display event")?;
-                    match chrono::DateTime::from_timestamp(*reset_at_epoch_secs, 0) {
-                        Some(reset_at) => {
-                            let reset_at = reset_at.with_timezone(&chrono::Local);
-                            let text = format!(
-                                "Rate limited; retrying at {}",
-                                reset_at.format("%Y-%m-%d %H:%M")
-                            );
+                    match rate_limit_status_text(*reset_at_epoch_secs, *kind, *limit_percent) {
+                        Some(text) => {
                             tokio::fs::write(&status_file, text)
                                 .await
                                 .context("Failed to write status file")?;
@@ -1970,6 +1975,9 @@ struct ClientHandlerContext {
     owner_shutdown_token: String,
     runtime_id: String,
     session_dir: PathBuf,
+    token_limit: Option<auth::TokenLimit>,
+    token_limit_file: PathBuf,
+    token_limit_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn runtime_info(
@@ -2044,6 +2052,49 @@ fn resolve_client(
     }
 }
 
+/// Error text for a token limit command on a session that has no OAuth usage
+/// source.
+const TOKEN_LIMIT_UNSUPPORTED: &str =
+    "token limit is only supported for claude-oauth and open-ai-oauth sessions";
+
+/// Apply a token limit command: check the value, write the limit file, and
+/// store the value in the shared handle. A rejected or failed command changes
+/// nothing.
+///
+/// The lock keeps the file write and the handle update in one step, so two
+/// concurrent commands cannot leave the file and the handle with different
+/// values.
+async fn apply_token_limit(
+    token_limit: Option<&auth::TokenLimit>,
+    limit_lock: &tokio::sync::Mutex<()>,
+    limit_file: &Path,
+    limit_percent: Option<u8>,
+) -> Result<()> {
+    let Some(token_limit) = token_limit else {
+        anyhow::bail!(TOKEN_LIMIT_UNSUPPORTED);
+    };
+    if let Some(percent) = limit_percent
+        && !(1..=100).contains(&percent)
+    {
+        anyhow::bail!("token limit must be between 1 and 100, got {percent}");
+    }
+    let _guard = limit_lock.lock().await;
+    let text = token_limit_file_text(limit_percent);
+    tokio::fs::write(limit_file, text)
+        .await
+        .with_context(|| format!("Failed to write token limit file {:?}", limit_file))?;
+    token_limit.set(limit_percent);
+    Ok(())
+}
+
+/// The text of `<session_dir>/token_limit.txt`: the decimal percentage, or an
+/// empty file when no limit is set.
+fn token_limit_file_text(limit_percent: Option<u8>) -> String {
+    limit_percent
+        .map(|percent| percent.to_string())
+        .unwrap_or_default()
+}
+
 async fn handle_client_inner(
     stream: UnixStream,
     context: ClientHandlerContext,
@@ -2060,6 +2111,9 @@ async fn handle_client_inner(
         owner_shutdown_token,
         runtime_id,
         session_dir,
+        token_limit,
+        token_limit_file,
+        token_limit_lock,
     } = context;
     let framed = Framed::new(stream, LengthDelimitedCodec::new());
     let (mut sink, mut stream) = framed.split();
@@ -2248,9 +2302,33 @@ async fn handle_client_inner(
                         match set_session_name(&session_dir, name.as_deref()) {
                             Ok(()) => {
                                 tracing::info!(
-                                    session_dir = %session_dir.display(),
+                                    session_dir = ?session_dir,
                                     name_chars,
                                     "session name updated"
+                                );
+                                send_msg(&mut sink, &ServerMessage::Ack).await?;
+                            }
+                            Err(e) => {
+                                send_msg(&mut sink, &ServerMessage::Error {
+                                    message: e.to_string(),
+                                }).await?;
+                            }
+                        }
+                    }
+                    ClientMessage::SetTokenLimit { limit_percent } => {
+                        match apply_token_limit(
+                            token_limit.as_ref(),
+                            &token_limit_lock,
+                            &token_limit_file,
+                            limit_percent,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                tracing::info!(
+                                    session_dir = ?session_dir,
+                                    limit_percent = ?limit_percent,
+                                    "session token limit updated"
                                 );
                                 send_msg(&mut sink, &ServerMessage::Ack).await?;
                             }

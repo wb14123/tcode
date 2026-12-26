@@ -54,9 +54,9 @@ async fn claude_runtime_uses_profile_specific_tokens_without_fallback() -> Resul
 
     write_tokens(&default_path, &token_fixture("default-claude-token"))?;
 
-    let (_, _, token_manager) = create_llm(&oauth_config("claude-oauth"), None).await?;
+    let (_, _, session_usage, _) = create_llm(&oauth_config("claude-oauth"), None).await?;
     assert!(
-        token_manager.is_some(),
+        session_usage.is_some(),
         "default profile should still load tokens"
     );
 
@@ -87,9 +87,9 @@ async fn openai_runtime_uses_profile_specific_tokens_when_profile_is_selected() 
 
     write_tokens(&profile_path, &token_fixture("work-openai-token"))?;
 
-    let (_, _, token_manager) = create_llm(&oauth_config("open-ai-oauth"), Some("work")).await?;
+    let (_, _, session_usage, _) = create_llm(&oauth_config("open-ai-oauth"), Some("work")).await?;
     assert!(
-        token_manager.is_some(),
+        session_usage.is_some(),
         "selected profile should load its OpenAI OAuth tokens",
     );
 
@@ -157,10 +157,15 @@ fn profile_auth_command_strings_are_rendered_correctly() {
 #[tokio::test]
 async fn api_key_providers_remain_unchanged() -> Result<()> {
     for provider in ["claude", "open-ai", "open-router"] {
-        let (_, _, token_manager) = create_llm(&api_key_config(provider), Some("work")).await?;
+        let (_, _, session_usage, token_limit) =
+            create_llm(&api_key_config(provider), Some("work")).await?;
         assert!(
-            token_manager.is_none(),
-            "API-key provider {provider} should not create an OAuth token manager",
+            session_usage.is_none(),
+            "API-key provider {provider} should not create a subscription usage cache",
+        );
+        assert!(
+            token_limit.is_none(),
+            "API-key provider {provider} should not carry a token limit handle",
         );
     }
 

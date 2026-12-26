@@ -172,11 +172,14 @@ mod tests {
 
     #[test]
     fn message_llm_rate_limited_serde() -> anyhow::Result<()> {
-        use crate::conversation::Message;
+        use crate::conversation::{Message, RateLimitKind};
         let msg = Message::LLMRateLimited {
             reason: "usage limit reached".to_string(),
             reset_at_epoch_secs: 1_780_000_000,
             wait_secs: 3602,
+            kind: RateLimitKind::Provider,
+            limit_percent: None,
+            usage_percent: None,
         };
         let json = serde_json::to_string(&msg)?;
         assert_eq!(
@@ -189,10 +192,71 @@ mod tests {
                 reason,
                 reset_at_epoch_secs,
                 wait_secs,
+                kind,
+                limit_percent,
+                usage_percent,
             } => {
                 assert_eq!(reason, "usage limit reached");
                 assert_eq!(reset_at_epoch_secs, 1_780_000_000);
                 assert_eq!(wait_secs, 3602);
+                assert_eq!(kind, RateLimitKind::Provider);
+                assert_eq!(limit_percent, None);
+                assert_eq!(usage_percent, None);
+            }
+            _ => panic!("Expected LLMRateLimited variant"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn message_token_limit_rate_limited_serde() -> anyhow::Result<()> {
+        use crate::conversation::{Message, RateLimitKind};
+        let msg = Message::LLMRateLimited {
+            reason: "token usage 85% is at or above the limit 80%".to_string(),
+            reset_at_epoch_secs: 1_780_000_000,
+            wait_secs: 3602,
+            kind: RateLimitKind::TokenLimit,
+            limit_percent: Some(80),
+            usage_percent: Some(85),
+        };
+        let json = serde_json::to_string(&msg)?;
+        assert_eq!(
+            json,
+            r#"{"LLMRateLimited":{"reason":"token usage 85% is at or above the limit 80%","reset_at_epoch_secs":1780000000,"wait_secs":3602,"kind":"token_limit","limit_percent":80,"usage_percent":85}}"#
+        );
+        let deserialized: Message = serde_json::from_str(&json)?;
+        match deserialized {
+            Message::LLMRateLimited {
+                kind,
+                limit_percent,
+                usage_percent,
+                ..
+            } => {
+                assert_eq!(kind, RateLimitKind::TokenLimit);
+                assert_eq!(limit_percent, Some(80));
+                assert_eq!(usage_percent, Some(85));
+            }
+            _ => panic!("Expected LLMRateLimited variant"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn message_rate_limited_without_kind_loads_as_provider() -> anyhow::Result<()> {
+        use crate::conversation::{Message, RateLimitKind};
+        // Events written before the kind field existed carry no kind.
+        let json = r#"{"LLMRateLimited":{"reason":"limit","reset_at_epoch_secs":1780000000,"wait_secs":10}}"#;
+        let deserialized: Message = serde_json::from_str(json)?;
+        match deserialized {
+            Message::LLMRateLimited {
+                kind,
+                limit_percent,
+                usage_percent,
+                ..
+            } => {
+                assert_eq!(kind, RateLimitKind::Provider);
+                assert_eq!(limit_percent, None);
+                assert_eq!(usage_percent, None);
             }
             _ => panic!("Expected LLMRateLimited variant"),
         }
