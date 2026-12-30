@@ -292,8 +292,14 @@ fn print_message(msg: &Message) {
                 aggregate_input_tokens, aggregate_output_tokens
             );
         }
-        Message::AssistantMediaOutput { media, .. } => {
-            if let Some(media) = media {
+        Message::AssistantMediaOutput {
+            media,
+            project_path,
+            ..
+        } => {
+            if let Some(path) = project_path {
+                println!("    [Media generated: {path}]");
+            } else if let Some(media) = media {
                 println!("    [Media generated: {}]", media.relative_path());
             } else {
                 println!("    [Media generation failed]");

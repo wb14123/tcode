@@ -158,10 +158,14 @@ pub struct PermissionState {
 
 /// Internal tracking for a pending permission request with multiple waiters.
 struct PendingRequest {
-    prompt: String,
-    waiters: HashMap<String, oneshot::Sender<ResolveOutcome>>,
-    preview_file_path: Option<PathBuf>,
+    waiters: HashMap<String, PendingWaiter>,
     once_only: bool,
+}
+
+struct PendingWaiter {
+    tx: oneshot::Sender<ResolveOutcome>,
+    prompt: String,
+    preview_file_path: Option<PathBuf>,
 }
 
 /// On-disk format for project-level permissions.
@@ -278,22 +282,17 @@ impl PermissionManager {
         };
         let request_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
+        let waiter = PendingWaiter {
+            tx,
+            prompt: prompt.to_string(),
+            preview_file_path,
+        };
         let mut pending = self.pending_requests.lock();
-        if let Some(existing) = pending.get_mut(&pk) {
-            existing.waiters.insert(request_id.clone(), tx);
-        } else {
-            let mut waiters = HashMap::new();
-            waiters.insert(request_id.clone(), tx);
-            pending.insert(
-                pk,
-                PendingRequest {
-                    prompt: prompt.to_string(),
-                    waiters,
-                    preview_file_path,
-                    once_only,
-                },
-            );
-        }
+        let request = pending.entry(pk).or_insert_with(|| PendingRequest {
+            waiters: HashMap::new(),
+            once_only,
+        });
+        request.waiters.insert(request_id.clone(), waiter);
         (request_id, rx)
     }
 
@@ -348,8 +347,8 @@ impl PermissionManager {
                 }
                 (PermissionDecision::AllowOnce, Some(rid)) => {
                     // AllowOnce: only approve the targeted waiter
-                    if let Some(tx) = request.waiters.remove(rid)
-                        && tx.send(ResolveOutcome::Allowed).is_err()
+                    if let Some(waiter) = request.waiters.remove(rid)
+                        && waiter.tx.send(ResolveOutcome::Allowed).is_err()
                     {
                         tracing::warn!("permission waiter dropped before AllowOnce was sent");
                     }
@@ -363,7 +362,7 @@ impl PermissionManager {
                     let request = pending
                         .remove(key)
                         .expect("key must exist: verified via get_mut under same lock");
-                    for (_, tx) in request.waiters {
+                    for PendingWaiter { tx, .. } in request.waiters.into_values() {
                         if tx.send(ResolveOutcome::Allowed).is_err() {
                             tracing::warn!("permission waiter dropped before decision was sent");
                         }
@@ -374,7 +373,7 @@ impl PermissionManager {
                     let request = pending
                         .remove(key)
                         .expect("key must exist: verified via get_mut under same lock");
-                    for (_, tx) in request.waiters {
+                    for PendingWaiter { tx, .. } in request.waiters.into_values() {
                         if tx.send(ResolveOutcome::Denied(reason.clone())).is_err() {
                             tracing::warn!("permission waiter dropped before decision was sent");
                         }
@@ -421,7 +420,7 @@ impl PermissionManager {
     pub fn close_all_pending(&self) {
         let mut pending = self.pending_requests.lock();
         for (_key, request) in pending.drain() {
-            for (_, tx) in request.waiters {
+            for PendingWaiter { tx, .. } in request.waiters.into_values() {
                 if tx.send(ResolveOutcome::Cancelled).is_err() {
                     tracing::warn!("permission waiter dropped before close was sent");
                 }
@@ -455,18 +454,17 @@ impl PermissionManager {
         let pending = self.pending_requests.lock();
         let pending_infos: Vec<PendingPermissionInfo> = pending
             .iter()
-            .map(|(k, r)| {
-                // Use the first waiter's request_id (arbitrary but stable for display)
-                let request_id = r.waiters.keys().next().cloned().unwrap_or_default();
-                PendingPermissionInfo {
+            .filter_map(|(k, r)| {
+                let (request_id, waiter) = r.waiters.iter().next()?;
+                Some(PendingPermissionInfo {
                     tool: k.tool.clone(),
-                    prompt: r.prompt.clone(),
+                    prompt: waiter.prompt.clone(),
                     key: k.key.clone(),
                     value: k.value.clone(),
-                    request_id,
-                    preview_file_path: r.preview_file_path.clone(),
+                    request_id: request_id.clone(),
+                    preview_file_path: waiter.preview_file_path.clone(),
                     once_only: r.once_only,
-                }
+                })
             })
             .collect();
 

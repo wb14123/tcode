@@ -640,12 +640,14 @@ pub enum Message {
         media_id: String,
     },
 
-    /// A media item was produced. `media` is Some if generation succeeded,
-    /// None if it failed. `media_id` correlates with AssistantMediaGenerating.
+    /// A successful output has one file reference. A failed output has none.
     AssistantMediaOutput {
         media_id: String,
         end_status: MessageEndStatus,
         media: Option<MediaData>,
+        /// Absolute path of a file saved directly in the project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_path: Option<String>,
     },
 
     /// Broadcast when an LLM request fails and is about to be retried.
@@ -2791,22 +2793,32 @@ impl MediaSink for ConversationMediaSink {
     }
 
     fn media_output(&self, media_id: &str, media: MediaData) {
-        if let Err(e) = self.client.notify_msg(Message::AssistantMediaOutput {
-            media_id: media_id.to_string(),
-            end_status: MessageEndStatus::Succeeded,
-            media: Some(media),
-        }) {
-            tracing::error!(error = %e, "failed to send AssistantMediaOutput");
-        }
+        self.finish(media_id, Some(media), None);
+    }
+
+    fn media_project_output(&self, media_id: &str, project_path: String) {
+        self.finish(media_id, None, Some(project_path));
     }
 
     fn media_failed(&self, media_id: &str) {
+        self.finish(media_id, None, None);
+    }
+}
+
+impl ConversationMediaSink {
+    fn finish(&self, media_id: &str, media: Option<MediaData>, project_path: Option<String>) {
+        let end_status = if media.is_some() || project_path.is_some() {
+            MessageEndStatus::Succeeded
+        } else {
+            MessageEndStatus::Failed
+        };
         if let Err(e) = self.client.notify_msg(Message::AssistantMediaOutput {
             media_id: media_id.to_string(),
-            end_status: MessageEndStatus::Failed,
-            media: None,
+            end_status,
+            media,
+            project_path,
         }) {
-            tracing::error!(error = %e, "failed to send AssistantMediaOutput for a failed item");
+            tracing::error!(error = %e, "failed to send AssistantMediaOutput");
         }
     }
 }

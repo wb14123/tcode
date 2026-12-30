@@ -29,6 +29,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use tools::image_gen::ImageGenerationMode;
 
 use crate::protocol::{
     ClientKind, ClientLeaseInfo, ClientMessage, RuntimeOwnerKind, ServerMessage,
@@ -647,8 +648,12 @@ impl Server {
         } else {
             self.session_dir.join("permissions.json")
         };
-        let system_prompt_builder =
-            tcode_system_prompt_builder(session_mode, self.container_config.clone());
+        let supports_image_generation = self.llm.supports_image_generation();
+        let system_prompt_builder = tcode_system_prompt_builder(
+            session_mode,
+            self.container_config.clone(),
+            supports_image_generation,
+        );
         let manager = ConversationManager::new_with_system_prompt_builder(
             permissions_path,
             self.container_config.clone(),
@@ -751,8 +756,15 @@ impl Server {
             }
             tools
         };
-        if self.llm.supports_image_generation() {
-            tools_list.push(Arc::new(tools::generate_image_tool()));
+        if supports_image_generation {
+            let mode = match session_mode {
+                SessionMode::WebOnly => ImageGenerationMode::WebOnly,
+                SessionMode::Normal if self.container_config.is_some() => {
+                    ImageGenerationMode::Container
+                }
+                SessionMode::Normal => ImageGenerationMode::Normal,
+            };
+            tools_list.push(Arc::new(tools::generate_image_tool(mode)));
         }
 
         let lsp_config_task = if session_mode.is_web_only() {
@@ -1318,7 +1330,7 @@ pub(crate) fn rate_limit_status_text(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_event_writer(
+pub(crate) fn run_event_writer(
     mut events: EventStream,
     display_file: PathBuf,
     status_file: PathBuf,

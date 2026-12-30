@@ -986,11 +986,13 @@ local function apply(model, event, envelope_id)
   elseif variant == 'AssistantMediaOutput' then
     merge_diff(diff, flush_pending_whitespace(model))
     merge_diff(diff, collapse_open_thinking(model))
-    if data.media and data.media.relative_path then
-      local el = add_element(model, {
-        type = 'media',
-        relative_path = data.media.relative_path,
-      })
+    local el
+    if type(data.project_path) == 'string' and data.project_path:sub(1, 1) == '/' then
+      el = add_element(model, { type = 'media', project_path = data.project_path })
+    elseif type(data.media) == 'table' and type(data.media.relative_path) == 'string' then
+      el = add_element(model, { type = 'media', relative_path = data.media.relative_path })
+    end
+    if el then
       diff.added[#diff.added + 1] = el
       model.tail = el
     end
@@ -1788,11 +1790,17 @@ local function element_layout(el, ctx)
     for _, l in ipairs(lines(el.message)) do out[#out + 1] = c_row(l) end
     return out
   elseif el.type == 'media' then
-    local media_root = ctx and ctx.media_root
-    if not media_root or not el.relative_path or el.relative_path == '' then
+    local path
+    if el.project_path then
+      path = el.project_path:gsub('[^A-Za-z0-9/._~-]', function(char)
+        return string.format('%%%02x', char:byte())
+      end)
+    elseif ctx and ctx.media_root and el.relative_path and el.relative_path ~= '' then
+      path = ctx.media_root .. el.relative_path
+    else
       return {}
     end
-    return { c_row(''), c_row(escape_nul('![img](file://' .. media_root .. el.relative_path .. ')')) }
+    return { c_row(''), c_row(escape_nul('![img](file://' .. path .. ')')) }
   elseif el.type == 'retry' then
     -- The reason may be a multi-line message (e.g. a JSON error body); split
     -- it so no buffer row carries an embedded newline.

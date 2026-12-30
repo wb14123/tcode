@@ -1,307 +1,414 @@
-//! The `generate_image` tool: generate or edit images via the provider's image API.
+//! Generate or edit images with the provider's image API.
 
 #[cfg(test)]
 mod image_gen_tests;
 
-use std::path::Path;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use llm_rs::image::{ImageInput, ImageParams, ImageRequest};
-use llm_rs::media::{ContentPart, MediaData};
-use llm_rs::tool::ToolContext;
-use llm_rs_macros::tool;
+use llm_rs::image::{ImageInput, ImageParams, ImageRequest, ImageResponse};
+use llm_rs::media::ContentPart;
+use llm_rs::tool::{MediaSink, Tool, ToolContext};
+use tcode_encoding::path_to_str;
 
-use crate::file_permission::check_file_read_permission;
+use crate::file_permission::{check_file_read_permission, check_resolved_write_permission};
+use crate::file_write_util::locked_write_no_follow;
 use crate::media_util;
 
-/// Default timeout for a single image API call, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
-
-/// Maximum number of input images allowed for an edit request.
 const MAX_EDIT_IMAGES: usize = 5;
-
-/// Maximum size of a single edit input image (50 MiB).
 const MAX_EDIT_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Generate a new image from a text prompt, or edit existing image files when
-/// `referenced_image_paths` is set.
-///
-/// The generated image is saved into the session's media directory and its
-/// absolute path is returned; the image is also shown to the user immediately.
-///
-/// `n` and `output_format` are requests to the backend and may be ignored: some
-/// backends always return a single PNG per call. Whatever the backend returns is
-/// what is saved, so the returned path's extension always matches the actual
-/// bytes. To get several images or a different format, call this tool several
-/// times.
-///
-/// The returned file is already displayed to the user, so do not render markdown
-/// images or links for it. The saved path can be passed back to `generate_image`
-/// with `referenced_image_paths` to edit it, or used with any other file tool the
-/// session provides.
-///
-/// Editing an image the user uploaded through the web UI is not supported,
-/// because the uploaded file's path is not available; pass explicit filesystem
-/// paths in `referenced_image_paths`.
-#[tool]
-#[allow(clippy::too_many_arguments)]
-pub fn generate_image(
-    ctx: ToolContext,
-    /// The image description, or for an edit the instruction describing the
-    /// change to make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageGenerationMode {
+    Normal,
+    Container,
+    WebOnly,
+}
+
+pub const CONTAINER_IMAGE_GUIDANCE: &str = "IMPORTANT: In container mode, set `output_path` \
+    inside the mounted project whenever you need the file in the container. Without \
+    `output_path`, the image stays in the host session directory. The `bash` tool cannot \
+    access that directory in the default container. Do not use `bash` to copy or move the \
+    image from there.";
+
+const DESCRIPTION: &str = "Generate a new image from a text prompt. To edit existing images, \
+    specify local files in `referenced_image_paths`. Images uploaded through the web UI do \
+    not have available file paths.\n\n\
+    The provider can ignore `n` and `output_format`. The tool returns the actual paths and \
+    media types. The user sees each image automatically. Do not add Markdown images or links.";
+
+const PROJECT_GUIDANCE: &str = "For project assets, always set `output_path` on the first call. \
+    Examples include game assets, icons, textures, illustrations, and website images. Use an \
+    absolute file path in the project. This saves disk space because the tool does not keep \
+    a session copy. Use the returned paths in the project. Omit `output_path` for a \
+    conversation preview or when you do not know the destination.\n\n\
+    The tool corrects the extension and adds _1, _2, etc. for multiple images. Write \
+    permission applies to each final path after generation.";
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct GenerateImageParams {
+    /// Describe the image or the change to make.
     prompt: String,
-    /// Paths of existing image files to edit. Omit to generate a new image. At
-    /// most 5 paths, each a png, jpg, jpeg, or webp file on the local filesystem.
-    #[serde(default)]
+    /// Supply up to 5 local PNG, JPEG, or WebP file paths for an edit. Omit to generate a new image.
     referenced_image_paths: Option<Vec<String>>,
-    /// Number of images to request (1-10). Omit to send no count and get the
-    /// backend's default. Some backends ignore this and return one image.
-    #[serde(default)]
+    /// For project assets, set an absolute host file path in the project on the first call.
+    /// The parent directory must exist.
+    output_path: Option<String>,
+    /// Number of images to request (1-10). Omit to use the provider default.
     n: Option<u32>,
-    /// Requested image size, e.g. "1024x1024" or "auto". Omit to send "auto".
-    #[serde(default)]
+    /// Requested image size, for example "1024x1024" or "auto". The default is "auto".
     size: Option<String>,
-    /// Requested quality: "low", "medium", "high", or "auto". Omit to send "auto".
-    #[serde(default)]
+    /// Requested quality: "low", "medium", "high", or "auto". The default is "auto".
     quality: Option<String>,
-    /// Set true to request a transparent background; otherwise an opaque
-    /// background is requested.
-    #[serde(default)]
+    /// Set true for a transparent background. The default is opaque.
     transparent_background: Option<bool>,
-    /// Requested output format: "png", "jpeg", or "webp". Omit to send no format.
-    /// Some backends ignore this.
-    #[serde(default)]
+    /// Requested output format: "png", "jpeg", or "webp". Omit to use the provider default.
     output_format: Option<String>,
-    /// Timeout in seconds for the image API call (default 300). Bounds only the
-    /// API call, not file reads or permission prompts.
-    #[serde(default)]
+    /// Timeout in seconds for the image API call only (default 300).
     timeout_seconds: Option<u64>,
+}
+
+pub fn generate_image_tool(mode: ImageGenerationMode) -> Tool {
+    let description = match mode {
+        ImageGenerationMode::Normal => format!("{DESCRIPTION}\n\n{PROJECT_GUIDANCE}"),
+        ImageGenerationMode::Container => {
+            format!("{DESCRIPTION}\n\n{PROJECT_GUIDANCE}\n\n{CONTAINER_IMAGE_GUIDANCE}")
+        }
+        ImageGenerationMode::WebOnly => {
+            format!("{DESCRIPTION}\n\nThe tool saves images in the session media directory.")
+        }
+    };
+    let mut tool = Tool::new("generate_image", description, None, move |ctx, params| {
+        generate_image(ctx, params, mode)
+    })
+    .with_self_managed_cancellation();
+    if mode == ImageGenerationMode::WebOnly
+        && let Some(properties) = tool
+            .param_schema
+            .as_object_mut()
+            .and_then(|schema| schema.get_mut("properties"))
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        properties.remove("output_path");
+    }
+    tool
+}
+
+fn generate_image(
+    ctx: ToolContext,
+    params: GenerateImageParams,
+    mode: ImageGenerationMode,
 ) -> impl tokio_stream::Stream<Item = Result<ContentPart, String>> {
     async_stream::stream! {
-        let media_dir = match ctx.session_dir.as_ref() {
-            Some(dir) => dir.media_dir(),
-            None => {
-                yield Err("Cannot generate image: no session directory is configured.".to_string());
-                return;
+        let result = tokio::select! {
+            biased;
+            result = run(&ctx, params, mode) => result.map_err(|error| format!("{error:#}")),
+            _ = ctx.cancel_token.cancelled() => {
+                Err("Image generation was cancelled. Do not retry this call.".to_string())
             }
         };
+        yield result;
+    }
+}
 
-        let llm = match ctx.llm.as_ref() {
-            Some(llm) => llm,
-            None => {
-                yield Err(
-                    "Image generation is unavailable: no LLM provider is configured.".to_string(),
-                );
-                return;
-            }
-        };
-        if !llm.supports_image_generation() {
-            yield Err("Image generation is not supported by the current provider.".to_string());
-            return;
+enum Destination {
+    Session(PathBuf),
+    Project(PathBuf),
+}
+
+async fn run(
+    ctx: &ToolContext,
+    params: GenerateImageParams,
+    mode: ImageGenerationMode,
+) -> Result<ContentPart> {
+    let destination = match params.output_path {
+        Some(path) => {
+            ensure!(
+                mode != ImageGenerationMode::WebOnly,
+                "Web-only sessions cannot save images to a project."
+            );
+            Destination::Project(project_path(&path)?)
         }
-
-        let background = if transparent_background.unwrap_or(false) {
+        None => Destination::Session(
+            ctx.session_dir
+                .as_ref()
+                .context("Cannot generate image: no session directory is configured.")?
+                .media_dir(),
+        ),
+    };
+    let llm = ctx
+        .llm
+        .as_ref()
+        .context("Image generation is unavailable: no LLM provider is configured.")?;
+    ensure!(
+        llm.supports_image_generation(),
+        "Image generation is not supported by the current provider."
+    );
+    let image_params = ImageParams {
+        prompt: params.prompt,
+        n: params.n,
+        size: params.size,
+        quality: params.quality,
+        background: if params.transparent_background.unwrap_or(false) {
             "transparent"
         } else {
             "opaque"
         }
-        .to_string();
+        .to_string(),
+        output_format: params.output_format,
+    };
+    let paths = params.referenced_image_paths.unwrap_or_default();
+    let request = if paths.is_empty() {
+        ImageRequest::Generate(image_params)
+    } else {
+        ImageRequest::Edit {
+            params: image_params,
+            images: read_inputs(ctx, paths).await?,
+        }
+    };
 
-        let params = ImageParams {
-            prompt,
-            n,
-            size,
-            quality,
-            background,
-            output_format,
-        };
+    ensure!(
+        !ctx.cancel_token.is_cancelled(),
+        "Image generation was cancelled."
+    );
+    let mut pending = PendingMedia::new(ctx);
+    let timeout_secs = params.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let response = tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        llm.generate_image(request),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Image generation timed out after {timeout_secs} seconds."))?
+    .map_err(|error| anyhow::anyhow!("Image generation failed: {error}"))?;
+    let count = response.images.len();
+    ensure!(count > 0, "Image generation returned no images.");
 
-        let request = match referenced_image_paths {
-            Some(paths) if !paths.is_empty() => {
-                if paths.len() > MAX_EDIT_IMAGES {
-                    yield Err(format!(
-                        "referenced_image_paths accepts at most {MAX_EDIT_IMAGES} paths, got {}.",
-                        paths.len()
-                    ));
-                    return;
+    let (mut lines, hint) = match destination {
+        Destination::Project(path) => (
+            save_project_images(ctx, &path, response, pending).await?,
+            "Use the returned paths directly.",
+        ),
+        Destination::Session(dir) => {
+            let mut lines = Vec::with_capacity(count);
+            for (index, encoded) in response.images.into_iter().enumerate() {
+                if index > 0 {
+                    pending = PendingMedia::new(ctx);
                 }
-
-                let mut images = Vec::with_capacity(paths.len());
-                for raw_path in &paths {
-                    let path = Path::new(raw_path);
-                    let canonical = match tokio::fs::canonicalize(path).await {
-                        Ok(canonical) => canonical,
-                        Err(error) => {
-                            yield Err(format!(
-                                "Failed to resolve referenced image {}: {error}",
-                                path.display()
-                            ));
-                            return;
-                        }
-                    };
-
-                    if let Err(error) =
-                        check_file_read_permission(&ctx.permission, &canonical, false).await
-                    {
-                        yield Err(error.to_string());
-                        return;
-                    }
-
-                    let metadata = match tokio::fs::metadata(&canonical).await {
-                        Ok(metadata) => metadata,
-                        Err(error) => {
-                            yield Err(format!(
-                                "Failed to read referenced image {}: {error}",
-                                canonical.display()
-                            ));
-                            return;
-                        }
-                    };
-                    if metadata.len() > MAX_EDIT_IMAGE_BYTES {
-                        yield Err(format!(
-                            "Referenced image {} is too large ({} bytes, max {} bytes).",
-                            canonical.display(),
-                            metadata.len(),
-                            MAX_EDIT_IMAGE_BYTES
-                        ));
-                        return;
-                    }
-
-                    let media_type = match edit_media_type(&canonical) {
-                        Some(media_type) => media_type,
-                        None => {
-                            yield Err(format!(
-                                "referenced_image_paths must be png, jpg, jpeg, or webp files: {}",
-                                canonical.display()
-                            ));
-                            return;
-                        }
-                    };
-
-                    let data = match tokio::fs::read(&canonical).await {
-                        Ok(data) => data,
-                        Err(error) => {
-                            yield Err(format!(
-                                "Failed to read referenced image {}: {error}",
-                                canonical.display()
-                            ));
-                            return;
-                        }
-                    };
-
-                    images.push(ImageInput {
-                        media_type: media_type.to_string(),
-                        data,
-                    });
-                }
-
-                ImageRequest::Edit { params, images }
+                let image = decode_image(index, &encoded, response.output_format.as_deref())?;
+                let (media, annotation) = media_util::save_raw_image_to_media(
+                    image.bytes,
+                    image.media_type,
+                    image.extension,
+                    &dir,
+                )
+                .await
+                .context("Failed to save generated image")?;
+                pending.finish(|sink, id| sink.media_output(id, media));
+                lines.push(annotation);
             }
-            _ => ImageRequest::Generate(params),
-        };
-
-        let mut pending_id = ctx.media_sink.as_ref().map(|sink| sink.media_started());
-
-        let timeout_secs = timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECS);
-        let response = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            llm.generate_image(request),
-        )
-        .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                fail_pending(&ctx, pending_id.take());
-                yield Err(format!("Image generation failed: {error}"));
-                return;
-            }
-            Err(_) => {
-                fail_pending(&ctx, pending_id.take());
-                yield Err(format!(
-                    "Image generation timed out after {timeout_secs} seconds."
-                ));
-                return;
-            }
-        };
-
-        let mut lines = Vec::new();
-        for (index, encoded) in response.images.iter().enumerate() {
-            let bytes = match base64::engine::general_purpose::STANDARD.decode(encoded) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    fail_pending(&ctx, pending_id.take());
-                    yield Err(format!(
-                        "Failed to decode image {index} from the provider: {error}"
-                    ));
-                    return;
-                }
+            let hint = if mode == ImageGenerationMode::Container {
+                CONTAINER_IMAGE_GUIDANCE
+            } else {
+                ""
             };
+            (lines, hint)
+        }
+    };
+    let noun = if count == 1 { "image" } else { "images" };
+    lines.push(format!(
+        "Generated {count} {noun}. To edit an image, pass its path in `referenced_image_paths`. \
+         The user can already see the result. Do not add Markdown images or links."
+    ));
+    if !hint.is_empty() {
+        lines.push(hint.to_owned());
+    }
+    Ok(ContentPart::Text(lines.join("\n")))
+}
 
-            let (media_type, extension) = media_util::sniff_image_type(&bytes)
-                .unwrap_or_else(|| format_to_media_type(response.output_format.as_deref()));
-
-            let (media, annotation) = match media_util::save_raw_image_to_media(
-                bytes,
-                media_type,
-                extension,
-                &media_dir,
-            )
+async fn read_inputs(ctx: &ToolContext, paths: Vec<String>) -> Result<Vec<ImageInput>> {
+    ensure!(
+        paths.len() <= MAX_EDIT_IMAGES,
+        "referenced_image_paths accepts at most {MAX_EDIT_IMAGES} paths, got {}.",
+        paths.len()
+    );
+    let mut images = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let path = tokio::fs::canonicalize(&raw)
             .await
-            {
-                Ok(saved) => saved,
-                Err(error) => {
-                    fail_pending(&ctx, pending_id.take());
-                    yield Err(format!("Failed to save generated image: {error}"));
-                    return;
-                }
-            };
+            .with_context(|| format!("Failed to resolve referenced image {raw}"))?;
+        check_file_read_permission(&ctx.permission, &path, false).await?;
+        let name = path_to_str(&path)?;
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .with_context(|| format!("Failed to read referenced image {name}"))?;
+        ensure!(
+            metadata.len() <= MAX_EDIT_IMAGE_BYTES,
+            "Referenced image {name} is too large ({} bytes, max {MAX_EDIT_IMAGE_BYTES} bytes).",
+            metadata.len()
+        );
+        let media_type = edit_media_type(&path).with_context(|| {
+            format!("referenced_image_paths must be png, jpg, jpeg, or webp files: {name}")
+        })?;
+        let data = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("Failed to read referenced image {name}"))?;
+        images.push(ImageInput {
+            media_type: media_type.to_string(),
+            data,
+        });
+    }
+    Ok(images)
+}
 
-            match pending_id.take() {
-                Some(id) => emit_output(&ctx, &id, media),
-                None => {
-                    if let Some(id) = ctx.media_sink.as_ref().map(|sink| sink.media_started()) {
-                        emit_output(&ctx, &id, media);
-                    }
-                }
-            }
+fn project_path(raw: &str) -> Result<PathBuf> {
+    let path = Path::new(raw);
+    ensure!(
+        path.is_absolute() && !raw.ends_with('/') && !raw.ends_with("/."),
+        "output_path must be an absolute file path: {raw}"
+    );
+    let name = path
+        .file_name()
+        .context("output_path must include a file name.")?;
+    let parent = path
+        .parent()
+        .context("output_path must have a parent directory.")?
+        .canonicalize()
+        .with_context(|| format!("Cannot resolve the parent directory for {raw}"))?;
+    ensure!(parent.is_dir(), "The parent of {raw} must be a directory.");
+    let path = parent.join(name);
+    target_metadata(&path)?;
+    Ok(path)
+}
 
-            lines.push(annotation);
-        }
-
-        fail_pending(&ctx, pending_id.take());
-
-        if lines.is_empty() {
-            yield Err("Image generation returned no images.".to_string());
-            return;
-        }
-
-        let count = lines.len();
-        let hint = if count == 1 {
-            "Generated 1 image. Pass its path back to generate_image with \
-             referenced_image_paths to edit it, or use it with any other file tool \
-             the session provides. It is already displayed to the user - do not \
-             render markdown images or links."
-                .to_string()
-        } else {
-            format!(
-                "Generated {count} images. Pass a path back to generate_image with \
-                 referenced_image_paths to edit it, or use them with any other file \
-                 tool the session provides. They are already displayed to the user - \
-                 do not render markdown images or links."
-            )
-        };
-
-        let mut output = lines.join("\n");
-        output.push('\n');
-        output.push_str(&hint);
-
-        yield Ok(ContentPart::Text(output));
+fn target_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    let name = path_to_str(path)?;
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
+        Ok(_) => bail!(
+            "The image destination must be a regular file. Directories and symbolic links are invalid: {name}"
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Cannot check image destination {name}")),
     }
 }
 
-/// Map an API-reported output format to `(media_type, extension)`, falling back
-/// to PNG for an unknown or absent value.
+struct DecodedImage {
+    bytes: Vec<u8>,
+    media_type: &'static str,
+    extension: &'static str,
+}
+
+fn decode_image(index: usize, encoded: &str, format: Option<&str>) -> Result<DecodedImage> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .with_context(|| format!("Failed to decode image {} from the provider", index + 1))?;
+    ensure!(!bytes.is_empty(), "The provider returned an empty image.");
+    let (media_type, extension) =
+        media_util::sniff_image_type(&bytes).unwrap_or_else(|| format_to_media_type(format));
+    Ok(DecodedImage {
+        bytes,
+        media_type,
+        extension,
+    })
+}
+
+fn final_path(path: &Path, image: &DecodedImage, index: usize, count: usize) -> Result<PathBuf> {
+    let mut name = path
+        .file_stem()
+        .context("Missing image file name")?
+        .to_owned();
+    if count > 1 {
+        name.push(format!("_{}", index + 1));
+    }
+    name.push(".");
+    if edit_media_type(path) == Some(image.media_type) {
+        name.push(path.extension().context("Missing image extension")?);
+    } else {
+        name.push(image.extension);
+    }
+    Ok(path.with_file_name(name))
+}
+
+struct ProjectImage {
+    image: DecodedImage,
+    path: String,
+    mtime: Option<SystemTime>,
+}
+
+async fn save_project_images<'a>(
+    ctx: &'a ToolContext,
+    path: &Path,
+    response: ImageResponse,
+    mut pending: PendingMedia<'a>,
+) -> Result<Vec<String>> {
+    let count = response.images.len();
+    let mut outputs = Vec::with_capacity(count);
+    let mut existing = HashSet::new();
+    for (index, encoded) in response.images.into_iter().enumerate() {
+        let image = decode_image(index, &encoded, response.output_format.as_deref())?;
+        let target = final_path(path, &image, index, count)?;
+        let path = path_to_str(&target)?.to_owned();
+        let mtime = match target_metadata(&target)? {
+            Some(metadata) => {
+                ensure!(
+                    existing.insert((metadata.dev(), metadata.ino())),
+                    "Duplicate image destination: {path}"
+                );
+                Some(
+                    metadata
+                        .modified()
+                        .with_context(|| format!("Cannot read the modification time for {path}"))?,
+                )
+            }
+            None => None,
+        };
+        outputs.push(ProjectImage { image, path, mtime });
+    }
+    for output in &outputs {
+        let action = if output.mtime.is_some() {
+            "Overwrite"
+        } else {
+            "Create"
+        };
+        let summary = format!(
+            "{action} {} ({}; {} bytes)",
+            output.path,
+            output.image.media_type,
+            output.image.bytes.len()
+        );
+        check_resolved_write_permission(
+            &ctx.permission,
+            Path::new(&output.path),
+            &format!("{summary}?"),
+            &summary,
+            "txt",
+        )
+        .await?;
+    }
+    let mut lines = Vec::with_capacity(count);
+    for ProjectImage { image, path, mtime } in outputs {
+        if !lines.is_empty() {
+            pending = PendingMedia::new(ctx);
+        }
+        let result =
+            locked_write_no_follow(Path::new(&path), &image.bytes, mtime, &ctx.cancel_token).await;
+        if let Err(error) = result {
+            lines.push(format!("Failed to save {path}: {error:#}"));
+            bail!("{}", lines.join("\n"));
+        }
+        lines.push(format!("[Image: {path} ({})]", image.media_type));
+        pending.finish(|sink, id| sink.media_project_output(id, path));
+    }
+    Ok(lines)
+}
+
 fn format_to_media_type(output_format: Option<&str>) -> (&'static str, &'static str) {
     match output_format {
         Some("jpeg") | Some("jpg") => ("image/jpeg", "jpg"),
@@ -310,31 +417,35 @@ fn format_to_media_type(output_format: Option<&str>) -> (&'static str, &'static 
     }
 }
 
-/// Media type for an edit input, derived from its file extension.
 fn edit_media_type(path: &Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_lowercase)
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
-        Some("webp") => Some("image/webp"),
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
         _ => None,
     }
 }
 
-/// Publish a produced media file for an already-started id.
-fn emit_output(ctx: &ToolContext, id: &str, media: MediaData) {
-    if let Some(sink) = ctx.media_sink.as_ref() {
-        sink.media_output(id, media);
+struct PendingMedia<'a>(Option<(&'a dyn MediaSink, String)>);
+
+impl<'a> PendingMedia<'a> {
+    fn new(ctx: &'a ToolContext) -> Self {
+        Self(
+            ctx.media_sink
+                .as_deref()
+                .map(|sink| (sink, sink.media_started())),
+        )
+    }
+
+    fn finish(&mut self, emit: impl FnOnce(&dyn MediaSink, &str)) {
+        if let Some((sink, id)) = self.0.take() {
+            emit(sink, &id);
+        }
     }
 }
 
-/// Mark a started-but-unresolved media id as failed.
-fn fail_pending(ctx: &ToolContext, id: Option<String>) {
-    if let (Some(sink), Some(id)) = (ctx.media_sink.as_ref(), id) {
-        sink.media_failed(&id);
+impl Drop for PendingMedia<'_> {
+    fn drop(&mut self) {
+        self.finish(|sink, id| sink.media_failed(id));
     }
 }

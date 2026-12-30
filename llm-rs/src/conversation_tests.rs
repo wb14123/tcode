@@ -1073,30 +1073,28 @@ mod tests {
         msgs.iter().filter(|m| pred(&m.msg)).count()
     }
 
-    /// A tool named `emit_media` whose handler starts one media item through the
-    /// sink and then either publishes it (`succeed = true`) or fails it, before
-    /// yielding a normal text result.
-    fn media_emitting_tool(succeed: bool) -> Arc<Tool> {
+    const PROJECT_PATH: &str = "/work/assets/été (#1)%.png";
+
+    fn media_emitting_tool() -> Arc<Tool> {
         #[derive(serde::Deserialize, schemars::JsonSchema)]
         struct Empty {}
 
         Arc::new(Tool::new(
             "emit_media",
-            "Emits one media item",
+            "Report media output for each storage type and a failure",
             None,
-            move |ctx: ToolContext, _params: Empty| {
-                let sink = ctx.media_sink.clone();
+            |ctx: ToolContext, _params: Empty| {
                 async_stream::stream! {
-                    if let Some(sink) = &sink {
+                    if let Some(sink) = ctx.media_sink {
                         let id = sink.media_started();
-                        if succeed {
-                            sink.media_output(
-                                &id,
-                                MediaData::new("out.png".to_string(), "image/png".to_string()),
-                            );
-                        } else {
-                            sink.media_failed(&id);
-                        }
+                        sink.media_output(
+                            &id,
+                            MediaData::new("out.png".to_string(), "image/png".to_string()),
+                        );
+                        let id = sink.media_started();
+                        sink.media_project_output(&id, PROJECT_PATH.to_string());
+                        let id = sink.media_started();
+                        sink.media_failed(&id);
                     }
                     yield Ok::<_, String>("emitted".to_string());
                 }
@@ -1188,56 +1186,36 @@ mod tests {
     #[tokio::test]
     async fn tool_media_sink_emits_generating_then_output() -> anyhow::Result<()> {
         use crate::conversation::Message;
+        use serde_json::json;
+
         let dir = TestDir::new("conversation");
-        let msgs = drive_with_media_tool(media_emitting_tool(true), dir.path()).await?;
-
-        let gen_idx = msgs
-            .iter()
-            .position(|m| matches!(&m.msg, Message::AssistantMediaGenerating { .. }))
-            .expect("expected AssistantMediaGenerating");
-        let out_idx = msgs
-            .iter()
-            .position(|m| matches!(&m.msg, Message::AssistantMediaOutput { .. }))
-            .expect("expected AssistantMediaOutput");
-        assert!(
-            gen_idx < out_idx,
-            "AssistantMediaGenerating must precede AssistantMediaOutput"
-        );
-
-        let gen_id = match &msgs[gen_idx].msg {
-            Message::AssistantMediaGenerating { media_id } => media_id.clone(),
-            _ => unreachable!(),
-        };
-        match &msgs[out_idx].msg {
-            Message::AssistantMediaOutput {
-                media_id,
-                end_status,
-                media,
-            } => {
-                assert_eq!(media_id, &gen_id, "output id must match generating id");
-                assert_eq!(*end_status, MessageEndStatus::Succeeded);
-                assert!(media.is_some(), "successful output must carry the media");
+        let msgs = drive_with_media_tool(media_emitting_tool(), dir.path()).await?;
+        let mut events = msgs.iter().filter_map(|m| match &m.msg {
+            Message::AssistantMediaGenerating { .. } | Message::AssistantMediaOutput { .. } => {
+                Some(&m.msg)
             }
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn tool_media_sink_failure_emits_failed_output() -> anyhow::Result<()> {
-        use crate::conversation::Message;
-        let dir = TestDir::new("conversation");
-        let msgs = drive_with_media_tool(media_emitting_tool(false), dir.path()).await?;
-
-        let out = msgs.iter().find_map(|m| match &m.msg {
-            Message::AssistantMediaOutput {
-                end_status, media, ..
-            } => Some((end_status, media.is_some())),
             _ => None,
         });
-        let (end_status, has_media) = out.expect("expected AssistantMediaOutput");
-        assert_eq!(*end_status, MessageEndStatus::Failed);
-        assert!(!has_media, "failed output must not carry media");
+        let mut ids = HashSet::new();
+        for mut output in [
+            json!({
+                "end_status": "Succeeded",
+                "media": {"relative_path": "out.png", "media_type": "image/png"}
+            }),
+            json!({"end_status": "Succeeded", "media": null, "project_path": PROJECT_PATH}),
+            json!({"end_status": "Failed", "media": null}),
+        ] {
+            let Some(Message::AssistantMediaGenerating { media_id }) = events.next() else {
+                anyhow::bail!("Expected a media start event");
+            };
+            assert!(ids.insert(media_id), "Each item must have a unique ID");
+            output["media_id"] = json!(media_id);
+            let expected = json!({"AssistantMediaOutput": output});
+            assert_eq!(serde_json::to_value(events.next())?, expected);
+            let saved: Message = serde_json::from_value(expected.clone())?;
+            assert_eq!(serde_json::to_value(saved)?, expected);
+        }
+        assert!(events.next().is_none());
         Ok(())
     }
 

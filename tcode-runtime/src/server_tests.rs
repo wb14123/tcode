@@ -9,11 +9,12 @@ use llm_rs::conversation::{
     ConversationState, Message, MessageEndStatus, RateLimitKind,
 };
 use llm_rs::llm::{ChatOptions, LLM, LLMEvent, LLMMessage, ModelInfo};
+use llm_rs::media::{ContentPart, MediaData};
 use llm_rs::permission::{
     KEY_HOSTNAME, KEY_PATH, PermissionKey, PermissionManager, PermissionScope, PermissionState,
     SCOPE_FILE_READ, SCOPE_FILE_WRITE, SCOPE_WEB_FETCH, WILDCARD_VALUE,
 };
-use llm_rs::tool::Tool;
+use llm_rs::tool::{ContainerConfig, Tool, normalize_schema};
 use tokio::net::UnixListener;
 use tokio_stream::Stream;
 
@@ -25,7 +26,8 @@ use crate::protocol::{
 use crate::server::{
     ClientLeaseTracker, EventWriterActivityGuard, Server, ServerRuntimeOptions,
     WebIdleShutdownPolicy, WorkActivityTracker, assistant_activity_key, close_stale_running_items,
-    next_tool_display_preview_chunk, tool_activity_key, validate_owner_shutdown_token,
+    next_tool_display_preview_chunk, run_event_writer, tool_activity_key,
+    validate_owner_shutdown_token,
 };
 use crate::session::{SessionMeta, SessionMode, read_session_meta, register_live_link_at};
 use crate::test_support::{HomeGuard, TestDir};
@@ -39,7 +41,7 @@ async fn test_conversation_client(dir: &Path) -> anyhow::Result<Arc<Conversation
     let manager = ConversationManager::new(permissions_file, None);
     let (_conv_id, client) = manager.new_conversation_with_id(
         "test-conv".to_string(),
-        Box::new(MockLlm::new()),
+        Box::new(MockLlm::default()),
         "test-model",
         vec![],
         ChatOptions::default(),
@@ -55,36 +57,17 @@ async fn test_conversation_client(dir: &Path) -> anyhow::Result<Arc<Conversation
     Ok(client)
 }
 
-#[derive(Clone)]
+type RegisteredTools = Vec<Arc<Tool>>;
+
+#[derive(Clone, Default)]
 struct MockLlm {
-    registered_tools: Arc<parking_lot::Mutex<Vec<String>>>,
+    registrations: Arc<parking_lot::Mutex<Vec<RegisteredTools>>>,
     supports_image_generation: bool,
-}
-
-impl MockLlm {
-    fn new() -> Self {
-        Self {
-            registered_tools: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            supports_image_generation: false,
-        }
-    }
-
-    fn with_registered_tools(registered_tools: Arc<parking_lot::Mutex<Vec<String>>>) -> Self {
-        Self {
-            registered_tools,
-            supports_image_generation: false,
-        }
-    }
-
-    fn with_image_generation(mut self, supported: bool) -> Self {
-        self.supports_image_generation = supported;
-        self
-    }
 }
 
 impl LLM for MockLlm {
     fn register_tools(&mut self, tools: Vec<Arc<Tool>>) {
-        *self.registered_tools.lock() = tools.iter().map(|tool| tool.name.clone()).collect();
+        self.registrations.lock().push(tools);
     }
 
     fn supports_image_generation(&self) -> bool {
@@ -144,7 +127,7 @@ fn test_server_with_token_limit(
         session_dir.join("effort.txt"),
         session_dir.clone(),
         session_dir.join("conversation.json"),
-        Box::new(MockLlm::new()),
+        Box::new(MockLlm::default()),
         "mock-model".to_string(),
         ChatOptions::default(),
         10,
@@ -352,7 +335,15 @@ fn write_runtime_resume_state(
     let state = ConversationState {
         id: id.to_string(),
         model: "mock-model".to_string(),
-        llm_msgs: vec![],
+        llm_msgs: vec![
+            LLMMessage::System(format!("Original system prompt for {id}.")),
+            LLMMessage::User(vec![ContentPart::Text("Describe the image.".to_string())]),
+            LLMMessage::Assistant {
+                content: "The image shows a tree.".to_string(),
+                tool_calls: vec![],
+                raw: None,
+            },
+        ],
         chat_options: ChatOptions::default(),
         total_input_tokens: 0,
         total_output_tokens: 0,
@@ -534,6 +525,62 @@ fn event_writer_activity_guard_keeps_work_finished_before_drop_inactive() {
     assert!(!tracker.has_active_work());
 }
 
+#[tokio::test]
+async fn event_writer_clears_media_status_for_session_project_and_failed_outputs()
+-> anyhow::Result<()> {
+    use futures::StreamExt;
+
+    let media = MediaData::new("image.png".to_string(), "image/png".to_string());
+    for (end_status, media, project_path) in [
+        (MessageEndStatus::Succeeded, Some(media), None),
+        (
+            MessageEndStatus::Succeeded,
+            None,
+            Some("/project/image.png".to_string()),
+        ),
+        (MessageEndStatus::Failed, None, None),
+    ] {
+        let dir = TestDir::new("server_tests");
+        let client = test_conversation_client(dir.path()).await?;
+        let status = dir.join("status.txt");
+        let pending_status = status.clone();
+        let events = client.subscribe_new().take(2).inspect(move |event| {
+            if let Ok(event) = event
+                && matches!(event.msg, Message::AssistantMediaOutput { .. })
+            {
+                assert_eq!(
+                    std::fs::read_to_string(&pending_status).as_deref().ok(),
+                    Some("Generating media...")
+                );
+            }
+        });
+        client.notify_msg(Message::AssistantMediaGenerating {
+            media_id: "image".to_string(),
+        })?;
+        client.notify_msg(Message::AssistantMediaOutput {
+            media_id: "image".to_string(),
+            end_status,
+            media,
+            project_path,
+        })?;
+        run_event_writer(
+            Box::pin(events),
+            dir.join("display.jsonl"),
+            status.clone(),
+            dir.join("token_usage.txt"),
+            dir.path().to_path_buf(),
+            SessionMode::Normal,
+            None,
+            client,
+            Default::default(),
+            Arc::new(WorkActivityTracker::new()),
+        )
+        .await?;
+        assert_eq!(std::fs::read_to_string(status)?, "Streaming...");
+    }
+    Ok(())
+}
+
 #[test]
 fn event_writer_assistant_activity_key_is_stable_across_message_events() {
     let tracker = Arc::new(WorkActivityTracker::new());
@@ -658,6 +705,10 @@ fn server_runtime_options_default_to_normal_session_mode() {
     );
 }
 
+fn tool_names(tools: &[Arc<Tool>]) -> Vec<&str> {
+    tools.iter().map(|tool| tool.name.as_str()).collect()
+}
+
 #[tokio::test]
 async fn web_only_runtime_reports_mode_and_registers_only_web_tools() -> anyhow::Result<()> {
     let dir = TestDir::new("r");
@@ -666,7 +717,7 @@ async fn web_only_runtime_reports_mode_and_registers_only_web_tools() -> anyhow:
     let _home_guard = HomeGuard::set(&home);
     let socket_path = dir.path().join("s");
     let owner_token = "owner-token";
-    let registered_tools = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let llm = MockLlm::default();
     let server = Server::new_with_runtime_options(
         socket_path.clone(),
         dir.path().join("display.jsonl"),
@@ -675,9 +726,7 @@ async fn web_only_runtime_reports_mode_and_registers_only_web_tools() -> anyhow:
         dir.path().join("effort.txt"),
         dir.path().to_path_buf(),
         dir.path().join("conversation.json"),
-        Box::new(MockLlm::with_registered_tools(Arc::clone(
-            &registered_tools,
-        ))),
+        Box::new(llm.clone()),
         "mock-model".to_string(),
         ChatOptions::default(),
         10,
@@ -697,13 +746,13 @@ async fn web_only_runtime_reports_mode_and_registers_only_web_tools() -> anyhow:
     assert!(info.active);
     assert_eq!(info.session_mode, SessionMode::WebOnly);
     assert_eq!(
-        registered_tools.lock().clone(),
-        vec![
-            "current_time".to_string(),
-            "web_fetch".to_string(),
-            "web_search".to_string(),
-            "subagent".to_string(),
-            "continue_subagent".to_string(),
+        tool_names(&llm.registrations.lock()[0]),
+        [
+            "current_time",
+            "web_fetch",
+            "web_search",
+            "subagent",
+            "continue_subagent"
         ]
     );
     assert!(!dir.path().join("lsp-hint.txt").exists());
@@ -726,105 +775,147 @@ async fn web_only_runtime_reports_mode_and_registers_only_web_tools() -> anyhow:
     Ok(())
 }
 
+fn test_container() -> ContainerConfig {
+    ContainerConfig {
+        name: "test-container".to_string(),
+        runtime: "docker".to_string(),
+        uid: 1000,
+        gid: 1000,
+        home: "/home/test".to_string(),
+    }
+}
+
+async fn image_tool_registrations(
+    session_mode: SessionMode,
+    container_config: Option<ContainerConfig>,
+    supports_image_generation: bool,
+) -> anyhow::Result<Vec<RegisteredTools>> {
+    let llm = MockLlm {
+        supports_image_generation,
+        ..MockLlm::default()
+    };
+    for resuming in [false, true] {
+        let dir = TestDir::new("r");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home)?;
+        let _home_guard = HomeGuard::set(&home);
+        let session_dir = dir.path().join("abc123xy");
+        std::fs::create_dir_all(&session_dir)?;
+        let state_file = session_dir.join("conversation-state.json");
+        let mut saved_states = Vec::new();
+        if resuming {
+            let child = session_dir.join("subagent-A");
+            std::fs::create_dir_all(&child)?;
+            for (path, id, depth) in [
+                (state_file.clone(), "root", 0),
+                (child.join("conversation-state.json"), "A", 1),
+            ] {
+                write_runtime_resume_state(&path, id, depth)?;
+                let original = std::fs::read_to_string(&path)?;
+                saved_states.push((path, original));
+            }
+        }
+        let socket_path = dir.path().join("s");
+        let owner_token = "owner-token";
+        let server = Server::new_with_runtime_options(
+            socket_path.clone(),
+            session_dir.join("display.jsonl"),
+            session_dir.join("status.txt"),
+            session_dir.join("usage.txt"),
+            session_dir.join("effort.txt"),
+            session_dir,
+            state_file,
+            Box::new(llm.clone()),
+            "mock-model".to_string(),
+            ChatOptions::default(),
+            10,
+            false,
+            None,
+            None,
+            container_config.clone(),
+            ServerRuntimeOptions {
+                owner_kind: RuntimeOwnerKind::Serve,
+                session_mode,
+                owner_shutdown_token: owner_token.to_string(),
+                lease_timeout: Duration::from_secs(60),
+            },
+            false,
+        );
+        let (info, _) = runtime_snapshots(server, socket_path, owner_token).await?;
+        assert_eq!(info.session_mode, session_mode);
+        assert_eq!(llm.registrations.lock().len(), if resuming { 3 } else { 1 });
+        for (path, original) in saved_states {
+            assert_eq!(std::fs::read_to_string(&path)?, original, "{path:?}");
+        }
+    }
+    Ok(std::mem::take(&mut *llm.registrations.lock()))
+}
+
 #[tokio::test]
 async fn web_only_runtime_registers_generate_image_when_supported() -> anyhow::Result<()> {
-    let dir = TestDir::new("r");
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home)?;
-    let _home_guard = HomeGuard::set(&home);
-    let socket_path = dir.path().join("s");
-    let owner_token = "owner-token";
-    let registered_tools = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let server = Server::new_with_runtime_options(
-        socket_path.clone(),
-        dir.path().join("display.jsonl"),
-        dir.path().join("status.txt"),
-        dir.path().join("usage.txt"),
-        dir.path().join("effort.txt"),
-        dir.path().to_path_buf(),
-        dir.path().join("conversation.json"),
-        Box::new(
-            MockLlm::with_registered_tools(Arc::clone(&registered_tools))
-                .with_image_generation(true),
-        ),
-        "mock-model".to_string(),
-        ChatOptions::default(),
-        10,
-        false,
-        None,
-        None,
-        None,
-        ServerRuntimeOptions {
-            owner_kind: RuntimeOwnerKind::Serve,
-            session_mode: SessionMode::WebOnly,
-            owner_shutdown_token: owner_token.to_string(),
-            lease_timeout: Duration::from_secs(60),
-        },
-        false,
-    );
-    let (info, _state) = runtime_snapshots(server, socket_path, owner_token).await?;
-    assert_eq!(info.session_mode, SessionMode::WebOnly);
-    assert_eq!(
-        registered_tools.lock().clone(),
-        vec![
-            "current_time".to_string(),
-            "web_fetch".to_string(),
-            "web_search".to_string(),
-            "subagent".to_string(),
-            "continue_subagent".to_string(),
-            "generate_image".to_string(),
-        ]
-    );
+    let registrations =
+        image_tool_registrations(SessionMode::WebOnly, Some(test_container()), true).await?;
+    for tools in registrations {
+        assert_eq!(
+            tool_names(&tools),
+            [
+                "current_time",
+                "web_fetch",
+                "web_search",
+                "subagent",
+                "continue_subagent",
+                "generate_image"
+            ]
+        );
+        let image = tools.last().expect("the last tool is generate_image");
+        assert!(
+            !normalize_schema(&image.param_schema)
+                .to_string()
+                .contains("output_path")
+        );
+        assert!(!image.description.contains("output_path"));
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn normal_runtime_registers_generate_image_when_supported() -> anyhow::Result<()> {
-    let dir = TestDir::new("r");
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home)?;
-    let _home_guard = HomeGuard::set(&home);
-    let session_dir = dir.path().join("abc123xy");
-    std::fs::create_dir_all(&session_dir)?;
-    let socket_path = dir.path().join("s");
-    let owner_token = "owner-token";
-    let registered_tools = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let server = Server::new_with_runtime_options(
-        socket_path.clone(),
-        session_dir.join("display.jsonl"),
-        session_dir.join("status.txt"),
-        session_dir.join("usage.txt"),
-        session_dir.join("effort.txt"),
-        session_dir.clone(),
-        session_dir.join("conversation.json"),
-        Box::new(
-            MockLlm::with_registered_tools(Arc::clone(&registered_tools))
-                .with_image_generation(true),
-        ),
-        "mock-model".to_string(),
-        ChatOptions::default(),
-        10,
-        false,
-        None,
-        None,
-        None,
-        ServerRuntimeOptions {
-            owner_kind: RuntimeOwnerKind::Serve,
-            session_mode: SessionMode::Normal,
-            owner_shutdown_token: owner_token.to_string(),
-            lease_timeout: Duration::from_secs(60),
-        },
-        false,
-    );
-    let (info, _state) = runtime_snapshots(server, socket_path, owner_token).await?;
-    assert_eq!(info.session_mode, SessionMode::Normal);
-    assert!(
-        registered_tools
-            .lock()
-            .contains(&"generate_image".to_string()),
-        "normal session with image-generation support must register generate_image: {:?}",
-        registered_tools.lock()
-    );
+    for container in [None, Some(test_container())] {
+        let in_container = container.is_some();
+        let registrations = image_tool_registrations(SessionMode::Normal, container, true).await?;
+        for tools in registrations {
+            let image = tools
+                .iter()
+                .find(|tool| tool.name == "generate_image")
+                .ok_or_else(|| anyhow::anyhow!("missing generate_image"))?;
+            let schema = normalize_schema(&image.param_schema);
+            let path = &schema["properties"]["output_path"];
+            assert_eq!(path["type"], "string");
+            assert!(path["description"].is_string());
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|field| field == "output_path"))
+            );
+            assert!(image.description.contains("output_path"));
+            assert_eq!(
+                image
+                    .description
+                    .contains(tools::image_gen::CONTAINER_IMAGE_GUIDANCE),
+                in_container
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn container_runtime_omits_generate_image_when_unsupported() -> anyhow::Result<()> {
+    let registrations =
+        image_tool_registrations(SessionMode::Normal, Some(test_container()), false).await?;
+    for tools in registrations {
+        assert!(!tool_names(&tools).contains(&"generate_image"));
+    }
     Ok(())
 }
 

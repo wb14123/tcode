@@ -176,6 +176,47 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn snapshot_tracks_each_write_after_removal_and_allow_once() -> anyhow::Result<()> {
+        let dir = TestDir::new();
+        let pm = PermissionManager::new(dir.path().join("permissions.json"));
+        let key = make_key(SCOPE_FILE_WRITE, KEY_PATH, utf8(dir.path()));
+        let mut writes = std::collections::HashMap::new();
+        for name in ["a.png", "b.png", "c.png"] {
+            let prompt = format!("Write {name}?");
+            let preview = dir.path().join(format!("preview-{name}"));
+            let (id, rx) = pm.register_request(
+                &key.tool,
+                &prompt,
+                &key.key,
+                &key.value,
+                Some(preview.clone()),
+                false,
+            );
+            writes.insert(id, (prompt, preview, rx));
+        }
+
+        for cancel in [true, false, false] {
+            let state = pm.snapshot();
+            assert_eq!(state.pending.len(), 1);
+            let shown = &state.pending[0];
+            let id = &shown.request_id;
+            let (prompt, preview, mut rx) = writes
+                .remove(id)
+                .ok_or_else(|| anyhow::anyhow!("No pending write for request {id}"))?;
+            assert_eq!(shown.prompt, prompt);
+            assert_eq!(shown.preview_file_path, Some(preview));
+            if cancel {
+                pm.remove_waiter(&key.tool, &key.key, &key.value, id);
+            } else {
+                pm.resolve(&key, &PermissionDecision::AllowOnce, Some(id))?;
+                assert!(matches!(rx.try_recv()?, ResolveOutcome::Allowed));
+            }
+        }
+        assert!(pm.snapshot().pending.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn allow_once_without_request_id_fails() {
         let pm = Arc::new(PermissionManager::new(temp_path()));

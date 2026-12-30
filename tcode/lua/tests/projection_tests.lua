@@ -490,6 +490,13 @@ test('media: concatenates the precomputed encoded media root', function()
   expect_rows(proj(el, 80, root), { '', '![img](file://' .. root .. 'pic with space.png)' }, 'encoded root')
 end)
 
+test('media: encode the project path in a local file URI', function()
+  local el = { type = 'media', project_path = '/work/a b(猫)/#50%?&[x]\n.png' }
+  local rows = { '', '![img](file:///work/a%20b%28%e7%8c%ab%29/%2350%25%3f%26%5bx%5d%0a.png)' }
+  expect_rows(proj(el), rows, 'encode special characters and UTF-8 without a media root')
+  expect_rows(proj(el, 80, '/session/media/'), rows, 'ignore the session root for a project file')
+end)
+
 test('media: zero rows without media_root or with an empty path', function()
   expect_rows(proj({ type = 'media', relative_path = 'p.png' }), {}, 'no media root')
   expect_rows(proj({ type = 'media', relative_path = '' }, 80, 'file:///root/'), {}, 'empty path')

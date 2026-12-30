@@ -8,11 +8,21 @@ mod tests {
     use crate::system_prompt::{project_instructions, tcode_system_prompt_builder};
     use crate::test_support::TestDir;
 
+    fn test_container() -> ContainerConfig {
+        ContainerConfig {
+            name: "test-container".to_string(),
+            runtime: "docker".to_string(),
+            uid: 1000,
+            gid: 1000,
+            home: "/home/test".to_string(),
+        }
+    }
+
     fn build_prompt(
         session_mode: SessionMode,
         container_config: Option<ContainerConfig>,
     ) -> String {
-        let builder = tcode_system_prompt_builder(session_mode, container_config);
+        let builder = tcode_system_prompt_builder(session_mode, container_config, false);
         builder(SystemPromptContext { subagent_depth: 0 }).unwrap()
     }
 
@@ -50,7 +60,7 @@ mod tests {
 
     #[test]
     fn subagent_prompt_includes_file_tool_preference() -> anyhow::Result<()> {
-        let builder = tcode_system_prompt_builder(SessionMode::Normal, None);
+        let builder = tcode_system_prompt_builder(SessionMode::Normal, None, false);
         let prompt = builder(SystemPromptContext { subagent_depth: 1 })?;
 
         assert!(prompt.starts_with("You are a subagent spawned for a specific task."));
@@ -62,16 +72,7 @@ mod tests {
 
     #[test]
     fn normal_system_prompt_includes_container_guidance_when_configured() {
-        let prompt = build_prompt(
-            SessionMode::Normal,
-            Some(ContainerConfig {
-                name: "test-container".to_string(),
-                runtime: "docker".to_string(),
-                uid: 1000,
-                gid: 1000,
-                home: "/home/test".to_string(),
-            }),
-        );
+        let prompt = build_prompt(SessionMode::Normal, Some(test_container()));
 
         assert!(prompt.contains("## Container Mode"));
         assert!(prompt.contains("test-container"));
@@ -79,17 +80,31 @@ mod tests {
     }
 
     #[test]
+    fn image_guidance_requires_a_supported_normal_container_session() -> anyhow::Result<()> {
+        for (mode, container, supported, expected) in [
+            (SessionMode::Normal, Some(test_container()), true, true),
+            (SessionMode::Normal, Some(test_container()), false, false),
+            (SessionMode::Normal, None, true, false),
+            (SessionMode::WebOnly, Some(test_container()), true, false),
+        ] {
+            let builder = tcode_system_prompt_builder(mode, container, supported);
+            for subagent_depth in [0, 1] {
+                let prompt = builder(SystemPromptContext { subagent_depth })?;
+                assert_eq!(
+                    prompt.contains(tools::image_gen::CONTAINER_IMAGE_GUIDANCE),
+                    expected
+                );
+                if mode.is_web_only() {
+                    assert!(!prompt.contains("output_path"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn web_only_system_prompt_omits_local_context_and_disabled_tool_guidance() {
-        let prompt = build_prompt(
-            SessionMode::WebOnly,
-            Some(ContainerConfig {
-                name: "test-container".to_string(),
-                runtime: "docker".to_string(),
-                uid: 1000,
-                gid: 1000,
-                home: "/home/test".to_string(),
-            }),
-        );
+        let prompt = build_prompt(SessionMode::WebOnly, Some(test_container()));
 
         assert!(!prompt.contains("Current directory:"));
         assert!(!prompt.contains("CLAUDE.md"));
@@ -110,7 +125,7 @@ mod tests {
 
     #[test]
     fn subagent_depth_selects_subagent_role() -> anyhow::Result<()> {
-        let builder = tcode_system_prompt_builder(SessionMode::WebOnly, None);
+        let builder = tcode_system_prompt_builder(SessionMode::WebOnly, None, false);
         let prompt = builder(SystemPromptContext { subagent_depth: 1 })?;
 
         assert!(prompt.starts_with("You are a subagent spawned for a specific task."));

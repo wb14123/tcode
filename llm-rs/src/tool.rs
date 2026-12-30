@@ -94,14 +94,14 @@ impl SessionDir {
 /// conversation layer, so a tool only needs to call the methods and does not
 /// have to know how events reach the user.
 pub trait MediaSink: Send + Sync {
-    /// Announce that a media item is being produced and return the id that a
-    /// later `media_output`/`media_failed` call must use. Callers that start an
-    /// item are responsible for resolving its id exactly once.
+    /// Start one media item. Use the returned ID for exactly one output or failure.
     fn media_started(&self) -> String;
 
-    /// Publish a produced media file, identified by a `media_started` id. The
-    /// media is a path reference, never the bytes themselves.
+    /// Report a file saved in session media.
     fn media_output(&self, media_id: &str, media: MediaData);
+
+    /// Report the absolute path of a file saved directly in the project.
+    fn media_project_output(&self, media_id: &str, project_path: String);
 
     /// Report that a started media item failed and will produce no output.
     fn media_failed(&self, media_id: &str);

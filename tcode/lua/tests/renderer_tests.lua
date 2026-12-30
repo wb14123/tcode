@@ -241,6 +241,37 @@ test('added: media renders blank + markdown image link from the media root', fun
   check(vim.bo[b].modifiable == false, 'buffer non-modifiable')
 end)
 
+test('media: replay keeps the live image links when project files are missing', function()
+  clear_errors()
+  local m = T.reset_model()
+  local live = new_buf()
+  local history = {}
+  local outputs = {
+    { media_id = 'm1', end_status = 'Succeeded', media = vim.NIL, project_path = tmp_dir .. '/image 1.png' },
+    { media_id = 'm2', end_status = 'Failed', media = vim.NIL },
+    { media_id = 'm3', end_status = 'Succeeded', media = vim.NIL, project_path = tmp_dir .. '/image 2.webp' },
+  }
+  for id, output in ipairs(outputs) do
+    local event = { AssistantMediaOutput = output }
+    apply_render(m, live, event)
+    history[id] = vim.json.encode({ id = id, msg = event })
+  end
+  local rows = lines_of(live)
+  check(#rows == 4 and rows[1] == '' and rows[3] == '', 'only the two successful outputs add rows')
+  check(vim.uri_to_fname(rows[2]:match('^!%[img%]%((.*)%)$')) == outputs[1].project_path, 'first image path')
+  check(vim.uri_to_fname(rows[4]:match('^!%[img%]%((.*)%)$')) == outputs[3].project_path, 'second image path')
+
+  local jsonl = tmp_dir .. '/media.jsonl'
+  vim.fn.writefile(history, jsonl)
+  T.reset_model()
+  local replay = new_buf()
+  local read = T.create_jsonl_reader(jsonl, replay, ns)
+  read()
+  check(vim.wait(500, function() return vim.deep_equal(lines_of(replay), rows) end),
+    'history shows the same links in the same order')
+  check(#recorded_errors == 0, 'no errors for missing project files or a failed output')
+end)
+
 test('added: media without a media root is skipped entirely', function()
   local m = T.reset_model()
   local b = new_buf()

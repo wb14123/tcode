@@ -865,6 +865,27 @@ test('elements: end_info/end_marker/retry/media/system_message exact fields', fu
   check(d8.added[1].level == 'Info', 'system message default level')
 end)
 
+test('media: keep project and session paths separate', function()
+  local m = T.reset_model()
+  local path = '/work/my image.png'
+  local direct = T.apply(m, { AssistantMediaOutput = { media = vim.NIL, project_path = path } }).added[1]
+  check(direct.type == 'media' and direct.project_path == path and direct.relative_path == nil,
+    'keep the absolute project path')
+  local session = T.apply(m, { AssistantMediaOutput = {
+    media = { relative_path = 'uuid.png' }, project_path = vim.NIL,
+  } }).added[1]
+  check(session.relative_path == 'uuid.png' and session.project_path == nil, 'ignore a null project path')
+  for _, output in ipairs({
+    { end_status = 'Failed', media = vim.NIL },
+    { end_status = 'Failed', media = vim.NIL, project_path = vim.NIL },
+    { media = { relative_path = vim.NIL } },
+    { project_path = 'relative.png' },
+  }) do
+    local d = T.apply(m, { AssistantMediaOutput = output })
+    check(#d.added == 0 and m.tail == session, 'skip output without a valid file reference')
+  end
+end)
+
 test('elements: field sweep across user_message/retry/media/end_marker/system_message', function()
   local m = T.reset_model()
   local d1 = T.apply(m, { UserMessage = { content = 'u', media_filenames = { 'a.png', 'b.png' }, created_at = 111 } })

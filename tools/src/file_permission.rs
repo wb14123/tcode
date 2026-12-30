@@ -136,19 +136,34 @@ pub async fn check_file_write_permission(
     preview_type: &str,
 ) -> Result<()> {
     let (canonical_path, exists) = canonicalize_path(path).await?;
-
-    let parent_dir = permission_dir_for(&canonical_path, false);
-    let permission_dir = widen_to_project_dir(&parent_dir);
-    if has_ancestor_permission(permission, SCOPE_FILE_WRITE, &canonical_path)? {
-        return Ok(());
-    }
-
-    let permission_dir_str = tcode_encoding::path_to_str(&permission_dir)?.to_string();
     let prompt = if exists {
         format!("Allow write to existing file {}?", path.display())
     } else {
         format!("Allow creating new file {}?", path.display())
     };
+    check_resolved_write_permission(
+        permission,
+        &canonical_path,
+        &prompt,
+        preview_content,
+        preview_type,
+    )
+    .await
+}
+
+pub(crate) async fn check_resolved_write_permission(
+    permission: &ScopedPermissionManager,
+    canonical_path: &Path,
+    prompt: &str,
+    preview_content: &str,
+    preview_type: &str,
+) -> Result<()> {
+    if has_ancestor_permission(permission, SCOPE_FILE_WRITE, canonical_path)? {
+        return Ok(());
+    }
+    let parent_dir = permission_dir_for(canonical_path, false);
+    let permission_dir = widen_to_project_dir(&parent_dir);
+    let permission_dir_str = tcode_encoding::path_to_str(&permission_dir)?;
 
     permission
         // NOTE: `permission_dir_str` must be a real canonicalized path, never
@@ -156,9 +171,9 @@ pub async fn check_file_write_permission(
         // store and only enters storage via the add-permission UI.
         .ask_permission_with_preview(
             SCOPE_FILE_WRITE,
-            &prompt,
+            prompt,
             "path",
-            &permission_dir_str,
+            permission_dir_str,
             preview_content,
             preview_type,
         )

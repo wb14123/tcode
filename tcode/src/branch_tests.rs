@@ -427,6 +427,7 @@ fn collect_media_refs_from_display_skips_none_and_dedups() {
                 media_id: "m1".to_string(),
                 end_status: MessageEndStatus::Succeeded,
                 media: Some(MediaData::new("x.png".to_string(), "image/png".to_string())),
+                project_path: None,
             },
         ),
         envelope(
@@ -435,6 +436,7 @@ fn collect_media_refs_from_display_skips_none_and_dedups() {
                 media_id: "m2".to_string(),
                 end_status: MessageEndStatus::Failed,
                 media: None,
+                project_path: None,
             },
         ),
         envelope(
@@ -443,6 +445,7 @@ fn collect_media_refs_from_display_skips_none_and_dedups() {
                 media_id: "m3".to_string(),
                 end_status: MessageEndStatus::Succeeded,
                 media: Some(MediaData::new("x.png".to_string(), "image/png".to_string())),
+                project_path: None,
             },
         ),
     ];
@@ -751,6 +754,60 @@ fn build_branch_content_copies_only_real_media_files() -> Result<()> {
         .collect();
     assert_eq!(copied.len(), 1, "only the real file must be copied");
     assert!(!staging.join("media").join("b.png").exists());
+    Ok(())
+}
+
+#[test]
+fn build_branch_content_keeps_project_paths_and_copies_only_session_media() -> Result<()> {
+    let dir = TestDir::new("branch");
+    let (source, staging) = empty_source_and_staging(&dir);
+    let project_file = dir.join("image (猫) #1.png");
+    std::fs::write(&project_file, b"project")?;
+    std::fs::create_dir(source.join("media"))?;
+    std::fs::write(source.join("media/session.png"), b"session")?;
+    let events = [
+        user_envelope(1, "draw", &[]),
+        envelope(
+            2,
+            Message::AssistantMediaOutput {
+                media_id: "m1".to_string(),
+                end_status: MessageEndStatus::Succeeded,
+                media: Some(MediaData::new(
+                    "session.png".to_string(),
+                    "image/png".to_string(),
+                )),
+                project_path: None,
+            },
+        ),
+        envelope(
+            3,
+            Message::AssistantMediaOutput {
+                media_id: "m2".to_string(),
+                end_status: MessageEndStatus::Succeeded,
+                media: None,
+                project_path: Some(project_file.to_str().expect("UTF-8 test path").to_string()),
+            },
+        ),
+        user_envelope(4, "next", &[]),
+    ];
+    let lines = read_lines(&write_display(&source, &events, &[]))?;
+    let cut = truncate_display_at_msg_id(&lines, 4)?;
+    assert_eq!(cut.retained_ids, [1, 2, 3]);
+    assert_eq!(
+        collect_media_refs_from_display(&cut.retained_envelopes),
+        ["session.png"]
+    );
+
+    let state = make_state(vec![user_msg("draw", &[])]);
+    build_branch_content(&source, &staging, &state, &cut)?;
+
+    assert_eq!(read_lines(&staging.join("display.jsonl"))?, lines[..3]);
+    assert_eq!(std::fs::read_dir(staging.join("media"))?.count(), 1);
+    assert_eq!(
+        std::fs::read(staging.join("media/session.png"))?,
+        b"session"
+    );
+    assert_eq!(std::fs::read(project_file)?, b"project");
     Ok(())
 }
 

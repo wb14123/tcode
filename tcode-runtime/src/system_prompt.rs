@@ -142,9 +142,14 @@ quotes, or special arrow characters — these break search and pattern matching.
 pub(crate) fn tcode_system_prompt_builder(
     session_mode: SessionMode,
     container_config: Option<ContainerConfig>,
+    supports_image_generation: bool,
 ) -> SystemPromptBuilder {
     Arc::new(move |context| match session_mode {
-        SessionMode::Normal => build_normal_system_prompt(context, container_config.as_ref()),
+        SessionMode::Normal => build_normal_system_prompt(
+            context,
+            container_config.as_ref(),
+            supports_image_generation,
+        ),
         SessionMode::WebOnly => build_web_only_system_prompt(context),
     })
 }
@@ -197,6 +202,7 @@ pub(crate) fn project_instructions(dir: &Path) -> anyhow::Result<Option<ProjectI
 fn build_normal_system_prompt(
     context: SystemPromptContext,
     container_config: Option<&ContainerConfig>,
+    supports_image_generation: bool,
 ) -> anyhow::Result<String> {
     let role = system_prompt_role(context.subagent_depth);
     let cwd = std::env::current_dir().with_context(|| "Failed to get current working directory")?;
@@ -241,6 +247,10 @@ fn build_normal_system_prompt(
             Some tools or commands available on the host may not be available inside the container.",
             config.name, config.runtime
         ));
+        if supports_image_generation {
+            prompt.push_str("\n\n");
+            prompt.push_str(tools::image_gen::CONTAINER_IMAGE_GUIDANCE);
+        }
     }
 
     Ok(prompt)
